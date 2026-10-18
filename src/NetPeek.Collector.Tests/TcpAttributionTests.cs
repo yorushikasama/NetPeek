@@ -37,10 +37,14 @@ public class TcpAttributionTests
     {
         // 表里的一条真实条目（本机 2026-10-10 实测，pid=23676 的那条 ESTABLISHED）：
         // 客户端端口 51754，服务端端口 51753，两端都在本进程名下。
+        //
+        // 地址编码是「按字节顺序原样打包」（127.0.0.1 → 0x7F000001），不再按小端拼。
+        // 两种写法只要两侧一致都能用，但 2026-10-19 改成字节序之后 IPv6 才能走满 128 位，
+        // 而构造函数是 internal 的，测试直接写常量时必须跟着编码走。
         var tableKey = new TcpConnectionTable.ConnKey(
-            0x0100007F,   // localAddr  = 127.0.0.1
+            0x7F000001,   // localAddr  = 127.0.0.1
             51754,        // localPort
-            0x0100007F,   // remoteAddr = 127.0.0.1
+            0x7F000001,   // remoteAddr = 127.0.0.1
             51753,        // remotePort
             false);       // isV6
 
@@ -99,6 +103,43 @@ public class TcpAttributionTests
         Assert.NotEqual(v4, v6);
         Assert.False(v4.IsV6);
         Assert.True(v6.IsV6);
+    }
+
+    /// <summary>
+    /// TCP 事件字段方向（2026-10-19）。ETW 的 saddr/sport 是**包**的源、daddr/dport 是
+    /// **包**的目的（Windows SDK 的 <c>TcpIp_TypeGroup1</c> 字段表），不是「本机/对端」：
+    ///   · 发送：local = saddr，remote = daddr；
+    ///   · 接收：local = daddr，remote = saddr。
+    ///
+    /// 旧实现两个方向都按 saddr=local 处理，于是接收事件的四元组本地/远端互换，
+    /// 拿它查连接表必然落空 —— 所有 TCP 下载都退回不可信的事件头 PID，
+    /// 而界面上的「对端」显示的是本机地址。这条断言把方向钉死。
+    /// </summary>
+    [Fact]
+    public void Tcp_endpoints_swap_direction_for_receive_events()
+    {
+        var saddr = IPAddress.Parse("93.184.216.34"); // 包里写的源：对端
+        var daddr = IPAddress.Parse("10.1.2.3");      // 包里写的目的：本机
+
+        // 发送：本机 → 对端。saddr 就是本机、daddr 就是对端，不换。
+        var sent = EtwSnapshotSource.TcpEndpoints(true, daddr, 54321, saddr, 443);
+        Assert.Equal(daddr, sent.Local);
+        Assert.Equal(54321, sent.LocalPort);
+        Assert.Equal(saddr, sent.Remote);
+        Assert.Equal(443, sent.RemotePort);
+
+        // 接收：对端 → 本机。包里的源是对端、目的是本机，必须换过来。
+        var recv = EtwSnapshotSource.TcpEndpoints(false, saddr, 443, daddr, 54321);
+        Assert.Equal(daddr, recv.Local);
+        Assert.Equal(54321, recv.LocalPort);
+        Assert.Equal(saddr, recv.Remote);
+        Assert.Equal(443, recv.RemotePort);
+
+        // 收发同一条连接必须给出同一个键 —— 这正是「查表能同时覆盖收发」的前提，
+        // 也是旧实现唯一没有坏掉的地方（两个方向都对调，反倒仍然自洽）。
+        Assert.Equal(
+            TcpConnectionTable.ConnKey.Create(sent.Local, sent.LocalPort, sent.Remote, sent.RemotePort),
+            TcpConnectionTable.ConnKey.Create(recv.Local, recv.LocalPort, recv.Remote, recv.RemotePort));
     }
 
     /// <summary>

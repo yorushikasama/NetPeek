@@ -101,7 +101,8 @@
   }
 
   // 转义统一走 common.js（U4 收敛），小窗也先加载那一份。
-  const esc = window.NetPeekCommon.escapeHtml;
+  // 现在 Top 列表改走 DOM API（textContent / 属性赋值），不再需要 esc；
+  // 图标仍从 common.js 取（它返回的是自有常量拼出的 SVG 串，不含外部数据）。
   const ic = window.NetPeekCommon.icon;
 
   // 首字母占位也走 common.js：小窗原来自己带了一份，与主界面那份逐字相同 ——
@@ -260,38 +261,123 @@
     setNum(els.ptUpV, els.ptUpU, splitRate(last.up));
   }
 
+  // 列表行缓存：应用名 → 节点。只在应用退出 Top N 时移除。
+  const listRows = new Map();
+
+  /**
+   * 建一行 Top 应用。结构一次建好，之后只改文本 —— 单帧里绝不再拼 innerHTML，
+   * 否则 `<img src>` 会随节点一起被换掉、图标重新解码。
+   */
+  function buildListItem(a) {
+    const row = document.createElement('div');
+    row.className = 'pitem';
+    const icon = document.createElement('span');
+    icon.className = 'pico';
+    if (a.IconBase64) {
+      const img = document.createElement('img');
+      img.alt = '';
+      img.src = a.IconBase64;
+      icon.appendChild(img);
+    } else {
+      icon.textContent = initialOf(a.Name);
+    }
+    const name = document.createElement('span');
+    name.className = 'pname';
+    name.title = a.Name;
+    name.textContent = a.Name;
+    const down = document.createElement('span');
+    down.className = 'prate is-down';
+    const up = document.createElement('span');
+    up.className = 'prate is-up';
+    // 箭头图标也只建一次：innerHTML 里放一次 SVG，后续改旁边的文本节点。
+    down.innerHTML = ic('arrow-down');
+    up.innerHTML = ic('arrow-up');
+    const downText = document.createTextNode('');
+    const upText = document.createTextNode('');
+    down.appendChild(downText);
+    up.appendChild(upText);
+    // 用 appendChild 而不是 append(...)：单测的最小 DOM 只实现了前者，
+    // 而这段逻辑值得被单测覆盖（它是「每秒重建」改成「就地更新」的唯一入口）。
+    row.appendChild(icon);
+    row.appendChild(name);
+    row.appendChild(down);
+    row.appendChild(up);
+    row._refs = { icon, name, downText, upText };
+    return row;
+  }
+
+  function updateListItem(row, a, peak) {
+    const r = row._refs;
+    // 占比不占列宽：整行背景一条从左起的极淡渐变，和主界面进程表同一条（§2.5）。
+    // 渐变写在 mini.css 的 .pitem 里，这里只写百分比 —— 颜色要跟着主题的下载色走。
+    const share = peak > 0 ? Math.min(100, Math.round(((a.DownBytes + a.UpBytes) / peak) * 100)) : 0;
+    row.style.setProperty('--share', `${share}%`);
+    // 图标后到（首帧没有、下一帧才有）：只有从「首字母占位」变「有图」时才换一次节点。
+    // 判定必须看「当前是不是 <img>」而不是「有没有子节点」—— 占位时那里放的是
+    // 首字母文本节点，按「无子节点」判会让图标永远补不上（单测就是这样抓到的）。
+    const first = r.icon.firstChild;
+    if (a.IconBase64) {
+      if (!first || first.tagName !== 'IMG') {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = a.IconBase64;
+        r.icon.replaceChildren(img);
+      } else if (first.getAttribute('src') !== a.IconBase64) {
+        // 逐路径图标终生不变，这里只会在同名的两个版本之间切换时走到。
+        first.src = a.IconBase64;
+      }
+    }
+    if (r.name.textContent !== a.Name) {
+      r.name.textContent = a.Name;
+      r.name.title = a.Name;
+    }
+    const d = splitRate(a.DownBytes);
+    const u = splitRate(a.UpBytes);
+    const dt = `${d.v} ${d.u}`;
+    const ut = `${u.v} ${u.u}`;
+    if (r.downText.nodeValue !== dt) r.downText.nodeValue = dt;
+    if (r.upText.nodeValue !== ut) r.upText.nodeValue = ut;
+  }
+
   function paintList(snap) {
     const apps = topApps(snap, TOP_N);
     if (!apps.length) {
+      // 空态也要先把缓存里的行摘掉，否则恢复流量时会拿旧节点去 insertBefore（顺序错乱）。
+      if (listRows.size) {
+        for (const row of listRows.values()) row.remove();
+        listRows.clear();
+      }
       els.list.replaceChildren(Object.assign(document.createElement('div'), {
         className: 'panel-empty',
         textContent: '当前没有进程在收发数据',
       }));
       return;
     }
+    // 空态节点还留着时先清掉（否则会与新行并存）。
+    const stale = els.list.querySelector('.panel-empty');
+    if (stale) stale.remove();
     // 占比按「下载+上传」总量，与上面的排序口径一致（§49）：只按下载算峰值/分子时，
     // 上传型应用（云同步、做种）会排在前面却是空条 —— 排序与占比条对不上。
     const peak = apps.reduce((m, a) => Math.max(m, a.DownBytes + a.UpBytes), 0);
-    const frag = document.createDocumentFragment();
-    for (const a of apps) {
-      const row = document.createElement('div');
-      row.className = 'pitem';
-      // 占比不占列宽：整行背景一条从左起的极淡渐变，和主界面进程表同一条（§2.5）。
-      // 渐变写在 mini.css 的 .pitem 里，这里只写百分比 —— 颜色要跟着主题的下载色走。
-      const share = peak > 0 ? Math.min(100, Math.round(((a.DownBytes + a.UpBytes) / peak) * 100)) : 0;
-      row.style.setProperty('--share', `${share}%`);
-      const d = splitRate(a.DownBytes);
-      const u = splitRate(a.UpBytes);
-      row.innerHTML = `
-        ${a.IconBase64
-          ? `<img src="${esc(a.IconBase64)}" alt="" />`
-          : `<span class="pico">${esc(initialOf(a.Name))}</span>`}
-        <span class="pname" title="${esc(a.Name)}">${esc(a.Name)}</span>
-        <span class="prate is-down">${ic('arrow-down')}${d.v} ${d.u}</span>
-        <span class="prate is-up">${ic('arrow-up')}${u.v} ${u.u}</span>`;
-      frag.appendChild(row);
+    // 行节点按应用名复用，不每秒重建整棵子树。
+    // 旧实现每帧用 innerHTML 重拼每一行：`<img src="data:...">` 随节点一起被替换，
+    // WebView 会重新解码 PNG —— 小窗常年挂在桌面上，这是纯白烧的 CPU；
+    // 替换节点还会打断鼠标悬停（title 提示闪一下）。
+    for (let i = 0; i < apps.length; i++) {
+      const a = apps[i];
+      let row = listRows.get(a.Name);
+      if (!row) {
+        row = buildListItem(a);
+        listRows.set(a.Name, row);
+      }
+      updateListItem(row, a, peak);
+      // 顺序变化只在位置不对时动 DOM（与主界面进程表同一条规矩）
+      if (els.list.children[i] !== row) els.list.insertBefore(row, els.list.children[i] || null);
     }
-    els.list.replaceChildren(frag);
+    const live = new Set(apps.map((a) => a.Name));
+    for (const [key, row] of listRows) {
+      if (!live.has(key)) { row.remove(); listRows.delete(key); }
+    }
     // 放不下的行会被列表底边拦腰截断 —— 静止看像渲染事故。溢出时给底部一层
     // 渐隐遮罩，把「还有更多」变成一个可读的视觉信号。
     els.list.classList.toggle('is-fade', els.list.scrollHeight > els.list.clientHeight + 2);

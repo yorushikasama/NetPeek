@@ -235,38 +235,32 @@ fn read_session(app: &AppHandle) -> std::io::Result<()> {
 /// maxminddb 查询是纯内存前缀树走查（微秒级），每帧几十个进程开销可忽略；
 /// 私网地址 / 查不到时不补字段，前端按「未知」显示。
 fn augment_countries(value: &mut serde_json::Value) {
-    // 先把 (下标, IP) 收出来放开不可变借用，再回填 —— 同一循环里又借又改借不动。
-    // IP 串成对复制（远端 IP 串都很短），免得借用横跨可变段。
-    let targets: Vec<(usize, String)> = value
-        .get("Processes")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    p.get("TopRemoteIp")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| (i, s.to_owned()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if targets.is_empty() {
-        return;
-    }
-
+    // 原地处理，不先收集 (下标, IP) 再做第二趟。
+    //
+    // 旧实现把每个远端 IP 串 `to_owned()` 一遍（几十个短串/秒，GC 压力不大但纯属白给），
+    // 而这里根本不需要跨越可变借用：把 `Processes` 整个 `as_array_mut()` 拿出来之后，
+    // 遍历与回填都在同一段可变借用里完成（查国家库不碰 `value`）。
+    //
+    // 私网/回环/组播不在库里，`country_code` 会返回空串、字段不写，前端按「未知」处理 ——
+    // 与之前一致，没有为它们加特判（判定的地方在 services.js 的 bogonLabel）。
     let Some(processes) = value.get_mut("Processes").and_then(|v| v.as_array_mut()) else {
         return;
     };
-    for (i, ip) in targets {
-        let cc = crate::geo::country_code(&ip);
+    for p in processes {
+        let Some(obj) = p.as_object_mut() else {
+            continue;
+        };
+        let Some(ip) = obj.get("TopRemoteIp").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if ip.is_empty() {
+            continue;
+        }
+        let cc = crate::geo::country_code(ip);
         if cc.is_empty() {
             continue;
         }
-        if let Some(obj) = processes.get_mut(i).and_then(|v| v.as_object_mut()) {
-            obj.insert("TopRemoteCountry".into(), serde_json::Value::String(cc));
-        }
+        obj.insert("TopRemoteCountry".into(), serde_json::Value::String(cc));
     }
 }
 

@@ -124,3 +124,29 @@ Bash 里也**直接跑得通整条 tauri 构建**（2026-09-16 实测 3m24s，�
 
 按天的日志在 `.workbuddy/memory/YYYY-MM-DD.md`（只追加）。透镜/可读性这条线的最新状态
 看 2026-09-15.md 的三次返工小节。
+
+## 铁律：ETW 四元组的方向按「包」读，不是按「本机/对端」（2026-10-19 立）
+
+`saddr/sport/daddr/dport` 是**包**的源/目的（SDK 的 `TcpIp_TypeGroup1`）。发送事件
+`local=saddr, remote=daddr`；**接收事件反过来**：`local=daddr, remote=saddr`。
+2026-10-10 那轮只验了发送方向，于是接收方向一直把四元组写反 —— 连接表按真实方向建键，
+查询必然落空，所有 TCP 下载悄悄退回事件头 PID；界面「对端」显示的是本机地址。
+方向归一只在 `EtwSnapshotSource.TcpEndpoints`，回归 `Tcp_endpoints_swap_direction_for_receive_events`
++ 合成表 `TcpConnectionTableTests.Parse_reads_ipv6_rows_with_the_owner_pid_layout` 双锁。
+
+另一条同源教训：**行布局类解析必须用合成输入做回归**。真机测试只能验「本进程的连接认得出来」，
+而 IPv6 偏移写错时的症状恰好也是「认不出来」—— 两者无法区分，且真机上 IPv6 连接很少，
+大概率整轮跑不到。合成的两行（字段互不相同）能一次性钉住行宽与全部偏移。
+
+## 检查表：排查「归因不对」时按这个顺序
+
+1. 方向对不对（`TcpEndpoints`，收发是否各自正确）
+2. 键的地址宽度（IPv6 必须 128 位，否则同 /64 撞键）
+3. 行布局（IPv4 24B / IPv6 56B，偏移见 `TcpConnectionTable` 类注释）
+4. 端口字节序（表里是网络序；用 `BinaryPrimitives.ReadUInt16BigEndian`，别手写交换）
+5. 是否走了校正（Send / Recv / Retransmit 六条回调，UDP 不需要）
+
+## 后台 agent 不可靠（2026-10-19）
+
+三路并行审计 agent 跑了两小时后全部返回 provider error，零产出。要读几十个文件的任务
+直接自己读，别开后台 agent 等报告。

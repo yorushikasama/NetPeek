@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using NetPeek.Collector.Sources;
 using Xunit;
@@ -104,6 +105,137 @@ public class TcpConnectionTableTests
             try { server.Close(); } catch { }
             try { client.Close(); listener.Stop(); } catch { }
         }
+    }
+
+    /// <summary>
+    /// IPv6 行布局的合成回归（2026-10-19）。
+    ///
+    /// 为什么必须有这一条：真机测试只能覆盖「本进程的连接认得出来」，而 IPv6 的
+    /// 偏移写错时**恰好也表现为认不出来** —— 两者症状一样，真机测试无法区分
+    /// 「这台机器没有 IPv6 连接」和「IPv6 解析全错」。而真机上 IPv6 连接是少数，
+    /// 很容易整轮都跑不到一条。这里按 Windows SDK 的 <c>MIB_TCP6ROW_OWNER_PID</c>
+    /// 构造一段缓冲区，把行宽（56）与四个偏移（本地端口 +20 / 远端地址 +24 /
+    /// 远端端口 +44 / PID +52）逐字段钉死。
+    ///
+    /// 改这段之前的样子：IPv6 用 <c>RowBytes=24</c> 步进、端口从 +8/+16 读 ——
+    /// 第一行之后全部错位，命中率恒为 0，所有 IPv6 TCP 流量都悄悄退回不可信的
+    /// 事件头 PID。不会崩、不会报错，只是归因全错。
+    /// </summary>
+    [Fact]
+    public void Parse_reads_ipv6_rows_with_the_owner_pid_layout()
+    {
+        var local = IPAddress.Parse("2001:db8::1");
+        var remote = IPAddress.Parse("2001:db8::2");
+        // 两条连接，后一条的字段与第一条全都不同：行距一旦写错，第二条会解析成
+        // 第一条（或读到半个地址），断言立刻掉下来。
+        var buffer = BuildTable(
+            TcpConnectionTable.RowBytesV6,
+            [
+                BuildV6Row(local, 443, remote, 51820, pid: 4321),
+                BuildV6Row(IPAddress.Parse("fe80::abcd"), 5555, IPAddress.Parse("2001:db8::ff"), 1234, pid: 8765),
+            ]);
+
+        var table = new Dictionary<TcpConnectionTable.ConnKey, uint>();
+        TcpConnectionTable.Parse(buffer, isV6: true, table);
+
+        Assert.Equal(2, table.Count);
+        Assert.Equal(4321u, table[TcpConnectionTable.ConnKey.Create(local, 443, remote, 51820)]);
+        Assert.Equal(8765u, table[TcpConnectionTable.ConnKey.Create(
+            IPAddress.Parse("fe80::abcd"), 5555, IPAddress.Parse("2001:db8::ff"), 1234)]);
+    }
+
+    /// <summary>
+    /// IPv6 地址必须走满 128 位。旧实现只取前 8 个字节（或按「取低 64 位」注释写，
+    /// 实际取的是前 8 字节），同一 /64 里的两条连接会撞成同一个键，属主互相串。
+    /// </summary>
+    [Fact]
+    public void IpV6_addresses_in_the_same_slash64_do_not_collide()
+    {
+        var a = TcpConnectionTable.ConnKey.Create(
+            IPAddress.Parse("2001:db8:1:2::aaaa"), 1000, IPAddress.Parse("2001:db8::1"), 443);
+        var b = TcpConnectionTable.ConnKey.Create(
+            IPAddress.Parse("2001:db8:1:2::bbbb"), 1000, IPAddress.Parse("2001:db8::1"), 443);
+
+        Assert.NotEqual(a, b);
+    }
+
+    /// <summary>
+    /// IPv4 行布局同样用合成输入钉住：表头 4 字节、行宽 24、端口网络序、PID 在 +20。
+    /// 端口字节序是这里最容易翻车的地方（当初两次改反），所以用一个大端值
+    /// （0xC931 = 51761）来区分「按网络序读」与「按主机序读」。
+    /// </summary>
+    [Fact]
+    public void Parse_reads_ipv4_rows_with_network_byte_order_ports()
+    {
+        const int pid = 2468;
+        var buffer = BuildTable(
+            TcpConnectionTable.RowBytesV4,
+            [BuildV4Row(IPAddress.Parse("10.1.2.3"), 51761, IPAddress.Parse("93.184.216.34"), 443, pid)]);
+
+        var table = new Dictionary<TcpConnectionTable.ConnKey, uint>();
+        TcpConnectionTable.Parse(buffer, isV6: false, table);
+
+        var key = TcpConnectionTable.ConnKey.Create(
+            IPAddress.Parse("10.1.2.3"), 51761, IPAddress.Parse("93.184.216.34"), 443);
+        Assert.Equal((uint)pid, table[key]);
+    }
+
+    /// <summary>
+    /// 表头声明的条数超过缓冲区实际长度时不能越界读。内核给的 dwNumEntries 与缓冲区
+    /// 长度理应一致，但这条路径读的是非托管内存，越界会触发托管 catch 接不住的
+    /// AccessViolationException —— 直接崩掉整个 LocalSystem 服务。
+    /// </summary>
+    [Fact]
+    public void Parse_never_reads_past_the_buffer()
+    {
+        var row = BuildV4Row(IPAddress.Parse("10.0.0.1"), 1234, IPAddress.Parse("10.0.0.2"), 80, 999);
+        // 声明 100 条，实际只给 1 条。
+        var buffer = new byte[4 + row.Length];
+        BinaryPrimitives.WriteInt32LittleEndian(buffer, 100);
+        row.CopyTo(buffer, 4);
+
+        var table = new Dictionary<TcpConnectionTable.ConnKey, uint>();
+        TcpConnectionTable.Parse(buffer, isV6: false, table);
+
+        Assert.Single(table);
+    }
+
+    private static byte[] BuildTable(int rowBytes, byte[][] rows)
+    {
+        var buffer = new byte[4 + rowBytes * rows.Length];
+        BinaryPrimitives.WriteInt32LittleEndian(buffer, rows.Length);
+        for (var i = 0; i < rows.Length; i++)
+        {
+            rows[i].CopyTo(buffer, 4 + rowBytes * i);
+        }
+
+        return buffer;
+    }
+
+    private static byte[] BuildV6Row(IPAddress local, int localPort, IPAddress remote, int remotePort, int pid)
+    {
+        var row = new byte[TcpConnectionTable.RowBytesV6];
+        local.GetAddressBytes().CopyTo(row, 0);
+        // dwLocalScopeId +16 留 0。
+        BinaryPrimitives.WriteUInt16BigEndian(row.AsSpan(20), (ushort)localPort);
+        remote.GetAddressBytes().CopyTo(row, 24);
+        // dwRemoteScopeId +40 留 0。
+        BinaryPrimitives.WriteUInt16BigEndian(row.AsSpan(44), (ushort)remotePort);
+        BinaryPrimitives.WriteInt32LittleEndian(row.AsSpan(48), 5); // dwState = ESTABLISHED，不参与解析
+        BinaryPrimitives.WriteInt32LittleEndian(row.AsSpan(52), pid);
+        return row;
+    }
+
+    private static byte[] BuildV4Row(IPAddress local, int localPort, IPAddress remote, int remotePort, int pid)
+    {
+        var row = new byte[TcpConnectionTable.RowBytesV4];
+        BinaryPrimitives.WriteInt32LittleEndian(row, 5); // dwState
+        local.GetAddressBytes().CopyTo(row, 4);
+        BinaryPrimitives.WriteUInt16BigEndian(row.AsSpan(8), (ushort)localPort);
+        remote.GetAddressBytes().CopyTo(row, 12);
+        BinaryPrimitives.WriteUInt16BigEndian(row.AsSpan(16), (ushort)remotePort);
+        BinaryPrimitives.WriteInt32LittleEndian(row.AsSpan(20), pid);
+        return row;
     }
 
     /// <summary>

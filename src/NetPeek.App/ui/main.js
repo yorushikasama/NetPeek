@@ -177,6 +177,25 @@ function setSplitText(el, text) {
   el.replaceChildren(value, u);
 }
 
+/**
+ * 「图标 + 数值」这种每秒刷新的单元格：图标只建一次，之后只改文本节点。
+ *
+ * 之前这里（以及检查栏的实时行）直接用 `innerHTML = icon(...) + 数值`，等于每秒
+ * 让 HTML 解析器把内联 SVG 重新解析一遍、把图形节点整棵重建 —— 值没变时也一样。
+ * 判定口径：图标名没变就复用，值没变就不写。
+ */
+function setIconValue(el, iconName, text) {
+  if (!el._iconNode || el._iconName !== iconName) {
+    const span = document.createElement('span');
+    span.innerHTML = window.NetPeekCommon.icon(iconName);
+    el._iconNode = span.firstChild || document.createTextNode('');
+    el._iconName = iconName;
+    el._iconText = document.createTextNode('');
+    el.replaceChildren(el._iconNode, el._iconText);
+  }
+  if (el._iconText.nodeValue !== text) el._iconText.nodeValue = text;
+}
+
 function fmtDuration(sec) {
   const s = Math.max(0, Math.floor(sec));
   const pad = (n) => String(n).padStart(2, '0');
@@ -1107,6 +1126,15 @@ function renderOverview(snap, procs) {
 // 详情行是「字符串 / 图标块」混排：国旗是图片节点，没法塞进 join 出来的字符串，
 // 所以按节点拼。分隔符统一在这里生成，调用方只关心片段顺序。
 function setInspMeta(parts) {
+  // 选中行的详情每秒重建一次。内容没变（最常见的稳态：同一个进程、同一秒的对端）
+  // 就整段跳过 —— 建节点、装 SVG、replaceChildren 都是白做，还会打断正在显示的提示。
+  // 键里包含整段可读文本与图标键：任一变化都重建，保证不会漏更新。
+  const sig = parts.map((p) => (
+    typeof p === 'string' ? `s:${p}` : `o:${p.lead || ''}|${p.icon || ''}|${p.text || ''}`
+  )).join('\u0000');
+  if (sig === els.inspMeta._sig && els.inspMeta.children.length > 0) return;
+  els.inspMeta._sig = sig;
+
   const frag = document.createDocumentFragment();
   parts.forEach((part, i) => {
     if (i > 0) frag.appendChild(document.createTextNode(' · '));
@@ -1171,8 +1199,11 @@ function renderDetail(snap, p) {
 
   els.inspFieldsSec.hidden = true;
   els.inspLiveSec.hidden = false;
-  els.inspLiveDown.innerHTML = window.NetPeekCommon.icon('caret-down') + fmtRate(p.DownloadBytes || 0);
-  els.inspLiveUp.innerHTML = window.NetPeekCommon.icon('caret-up') + fmtRate(p.UploadBytes || 0);
+  // 每秒重建两次 innerHTML 只为换一个数字：解析器要把那段内联 SVG 重新走一遍，
+  // 还会重建图形节点。改成「图标节点建一次、之后只写文本节点」——与表格速率列
+  // setRateCell 同一条路（那边早就这么做了，这里一直漏着）。
+  setIconValue(els.inspLiveDown, 'caret-down', fmtRate(p.DownloadBytes || 0));
+  setIconValue(els.inspLiveUp, 'caret-up', fmtRate(p.UploadBytes || 0));
   drawProcChart(p);
   render30Day(name);
 }

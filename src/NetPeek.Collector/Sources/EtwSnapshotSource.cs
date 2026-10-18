@@ -64,6 +64,14 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     // 只在快照线程（GetSnapshot）与连接切换间隙访问，二者严格串行。
     private readonly HashSet<string> _iconPathsSent = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 上次清理 <see cref="_iconPathsSent"/> 时图标缓存所处的代次。
+    /// 图标缓存超过容量会整表清空（见 <see cref="ProcessIconCache.Generation"/>），
+    /// 那时「已下发」的记录就作废了 —— 不清掉的话，那些路径再也不会重发图标，
+    /// 界面上表现为「用久了图标一个个消失」。
+    /// </summary>
+    private int _iconGenerationSeen;
+
     /// <summary>ETW 会话的启动状态。见 <see cref="_state"/>。</summary>
     private enum SessionState
     {
@@ -469,19 +477,78 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     // 对端追踪：TCP 发送取目的端（daddr/dport）、接收取源端（saddr/sport）——
     // 「远端」永远是对面的那台机器。IPv6 事件类同名字段同理。
     //
+    // **接收方向必须把字段名换过来用**（2026-10-19 修正）：ETW 的 TcpIp 事件里
+    // daddr/saddr 是**包的**目的/源地址，不是「本机/对端」。对发送事件两者同向
+    // （本机发往对端），对接收事件则相反 —— 包从对端来、落到本机。所以：
+    //   · 发送：local = saddr, remote = daddr
+    //   · 接收：local = daddr, remote = saddr
+    // 旧实现两个方向都按 saddr=local 传，接收事件的四元组因此**本地/远端互换**，
+    // 查连接表必然落空（表里存的是真实方向），所有下载流量都退回不可信的事件头 PID
+    // —— 正好是这个类要修的问题，却在接收方向上原样留着。对端显示同理：
+    // 旧实现把接收事件的 daddr（本机地址）当成「远端」显示在界面上。
+    //
     // TCP 走 AddTcp（带四元组）：事件头 PID 对 TCP 不可信，要查连接表校正属主，
     // 见 CorrectTcpPid。UDP 走 Add：实测事件头 PID 对 UDP 是准确的，不必查表。
-    private void OnTcpSend(TcpIpSendTraceData data) => AddTcp(data.ProcessID, data.size, isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
-    private void OnTcpRecv(TcpIpTraceData data) => AddTcp(data.ProcessID, data.size, isUpload: false, data.saddr, data.sport, data.daddr, data.dport);
+    private void OnTcpSend(TcpIpSendTraceData data)
+    {
+        var (local, lport, remote, rport) = TcpEndpoints(isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
+        AddTcp(data.ProcessID, data.size, isUpload: true, local, lport, remote, rport);
+    }
+
+    private void OnTcpRecv(TcpIpTraceData data)
+    {
+        var (local, lport, remote, rport) = TcpEndpoints(isUpload: false, data.saddr, data.sport, data.daddr, data.dport);
+        AddTcp(data.ProcessID, data.size, isUpload: false, local, lport, remote, rport);
+    }
+
     private void OnUdpSend(UdpIpTraceData data) => Add(data.ProcessID, data.size, isUpload: true, data.daddr, data.dport);
     private void OnUdpRecv(UdpIpTraceData data) => Add(data.ProcessID, data.size, isUpload: false, data.saddr, data.sport);
     // 注意：库把 IPv6 UDP 的类名拼成了 UpdIpV6TraceData（少了一个 d），这是 TraceEvent 3.2.6 的既有拼写。
     private void OnUdpSendV6(UpdIpV6TraceData data) => Add(data.ProcessID, data.size, isUpload: true, data.daddr, data.dport);
     private void OnUdpRecvV6(UpdIpV6TraceData data) => Add(data.ProcessID, data.size, isUpload: false, data.saddr, data.sport);
-    private void OnTcpSendV6(TcpIpV6SendTraceData data) => AddTcp(data.ProcessID, data.size, isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
-    private void OnTcpRecvV6(TcpIpV6TraceData data) => AddTcp(data.ProcessID, data.size, isUpload: false, data.saddr, data.sport, data.daddr, data.dport);
-    private void OnRetransmit(TcpIpTraceData data) => AddRetransmit(data.ProcessID, data.size, data.daddr);
-    private void OnRetransmitV6(TcpIpV6TraceData data) => AddRetransmit(data.ProcessID, data.size, data.daddr);
+    private void OnTcpSendV6(TcpIpV6SendTraceData data)
+    {
+        var (local, lport, remote, rport) = TcpEndpoints(isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
+        AddTcp(data.ProcessID, data.size, isUpload: true, local, lport, remote, rport);
+    }
+
+    private void OnTcpRecvV6(TcpIpV6TraceData data)
+    {
+        var (local, lport, remote, rport) = TcpEndpoints(isUpload: false, data.saddr, data.sport, data.daddr, data.dport);
+        AddTcp(data.ProcessID, data.size, isUpload: false, local, lport, remote, rport);
+    }
+
+    // 重传也是这条连接上的包，事件头 PID 与 Send 同样不可信；它带的正是完好的四元组，
+    // 所以走与 Send 相同的校正。旧实现直接信 header PID，实测里那些被误记到
+    // System/msedge 的 TCP 上传，其对应的重传同样会被记错人。
+    private void OnRetransmit(TcpIpTraceData data)
+    {
+        var (local, lport, remote, rport) = TcpEndpoints(isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
+        AddRetransmit(CorrectTcpPid(data.ProcessID, local, lport, remote, rport), data.size, remote);
+    }
+
+    private void OnRetransmitV6(TcpIpV6TraceData data)
+    {
+        var (local, lport, remote, rport) = TcpEndpoints(isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
+        AddRetransmit(CorrectTcpPid(data.ProcessID, local, lport, remote, rport), data.size, remote);
+    }
+
+    /// <summary>
+    /// 把 ETW 的 <c>saddr/sport/daddr/dport</c> 归一成「本地端点 + 远端端点」。
+    ///
+    /// 这四个字段的语义是**包的**源/目的，不是「本机/对端」（见 Windows SDK 的
+    /// <c>TcpIp_TypeGroup1</c>：daddr = Destination IP、saddr = Source IP）：
+    ///   · 发送事件：包从本机出发 → 源 = 本地、目的 = 远端；
+    ///   · 接收事件：包从对端到来 → 源 = 远端、目的 = 本地。
+    /// 所以接收方向必须把两者对调，否则连接表按真实方向建的键永远查不中 ——
+    /// 所有下载流量都会退回不可信的事件头 PID，而「远端」还会显示成本机地址。
+    ///
+    /// 抽成 internal 纯函数是为了能被单测直接钉住：事件回调本身依赖 ETW 会话
+    /// （需要管理员且不可复现），而**方向**恰好是这里最容易写反、症状又最隐蔽的一环。
+    /// </summary>
+    internal static (IPAddress Local, int LocalPort, IPAddress Remote, int RemotePort) TcpEndpoints(
+        bool isUpload, IPAddress saddr, int sport, IPAddress daddr, int dport)
+        => isUpload ? (saddr, sport, daddr, dport) : (daddr, dport, saddr, sport);
 
     // 进程创建（含 rundown）：把身份抓进元数据缓存的身份表。data.TimeStamp 对 ProcessStart
     // 就是创建时刻；对 DCStart 是会话启动时刻，但那类进程此刻还活着，RecordStart 会开句柄取到
@@ -668,30 +735,37 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
         // 不用 IPAddress.IsLoopbackAddress：TraceEvent 3.2.6 是 netstandard2.0 程序集，
         // 编译时 System.Net.IPAddress 会绑到那一版上，而 IsLoopbackAddress 是 .NET Core 3.0
         // 才加的，编译不过（实测 CS1061）。这里直接比字节，任何目标框架下都成立。
-        if (addr.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        //
+        // 也不再用 GetAddressBytes() / MapToIPv4()：前者每次分配一个 byte[]，后者再
+        // 分配一个 IPAddress —— 而这条判定在 ETW 派发线程上每秒跑几十万次（每个
+        // 网络事件一次）。改成 span 写栈缓冲：零分配，语义不变。
+        Span<byte> b = stackalloc byte[16];
+        b.Clear();
+        if (!addr.TryWriteBytes(b, out var written))
         {
-            // ::1 全是 0 只有末位 1；IPv4-mapped（::ffff:127.x）也在此族，交给下面统一判定。
-            if (addr.Equals(IPAddress.IPv6Loopback))
-            {
-                return true;
-            }
-
-            if (addr.IsIPv4MappedToIPv6)
-            {
-                return IsLoopbackV4(addr.MapToIPv4());
-            }
-
             return false;
         }
 
-        return IsLoopbackV4(addr);
-    }
+        if (addr.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && written == 16)
+        {
+            // ::1 全是 0 只有末位 1；IPv4-mapped（::ffff:127.x，写成 10 个 0 + ff ff + v4）也在此族。
+            var isV4Mapped = b[..10].IndexOfAnyExcept((byte)0) < 0
+                && b[10] == 0xFF && b[11] == 0xFF;
+            if (isV4Mapped)
+            {
+                return b[12] == 127;
+            }
 
-    /// <summary>IPv4 回环：127.0.0.0/8 整个网段，不只是 127.0.0.1。</summary>
-    private static bool IsLoopbackV4(IPAddress addr)
-    {
-        var bytes = addr.GetAddressBytes();
-        return bytes.Length == 4 && bytes[0] == 127;
+            for (var i = 0; i < 15; i++)
+            {
+                if (b[i] != 0) return false;
+            }
+
+            return b[15] == 1;
+        }
+
+        // IPv4 回环：127.0.0.0/8 整个网段，不只是 127.0.0.1。
+        return written == 4 && b[0] == 127;
     }
 
     public TrafficSnapshot GetSnapshot()
@@ -731,6 +805,15 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
         var processes = new List<ProcessTraffic>(_counters.Count);
         ulong totalDown = 0, totalUp = 0;
         Dictionary<string, string>? iconUpdates = null;
+
+        // 图标缓存的整表清空（超出容量）会让「已下发」记录失效：清掉它，本帧自然重发。
+        // 代次只在清空时变，稳态下就是一次 int 比较。
+        var iconGeneration = _icons.Generation;
+        if (iconGeneration != _iconGenerationSeen)
+        {
+            _iconGenerationSeen = iconGeneration;
+            _iconPathsSent.Clear();
+        }
 
         foreach (var (pid, counter) in _counters)
         {

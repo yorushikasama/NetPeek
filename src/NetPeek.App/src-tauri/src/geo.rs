@@ -40,16 +40,20 @@ fn db() -> &'static RwLock<Db> {
 }
 
 fn query<S: AsRef<[u8]>>(reader: &Reader<S>, addr: IpAddr) -> String {
-    // 用 serde_json::Value 接记录，不依赖 crate 的 geoip2 类型集，少一个 feature 顾虑。
-    let Ok(record) = reader.lookup::<serde_json::Value>(addr) else {
+    // 用 crate 自带的 geoip2::Country 接记录，而不是 serde_json::Value。
+    //
+    // 之前走 Value 的理由是「少一个 feature 顾虑」，代价是每查一次都要为整条记录
+    // 建一棵 JSON 树 + 一堆 String（国家名是 BTreeMap<&str,&str>，但 Value 会把键值
+    // 全部 owned 化）。pipe 线程每秒为每个带对端的进程查一次，稳态几十次/秒，
+    // 这笔分配白付。geoip2 是 maxminddb 的默认模块、无需 feature 开关。
+    let Ok(record) = reader.lookup::<maxminddb::geoip2::Country>(addr) else {
         return String::new();
     };
     record
-        .get("country")
-        .and_then(|c| c.get("iso_code"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_uppercase()
+        .country
+        .and_then(|c| c.iso_code)
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default()
 }
 
 /// 查询国家/地区 ISO 3166-1 二字码（如 "JP"、"US"）。

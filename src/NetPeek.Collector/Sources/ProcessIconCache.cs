@@ -43,6 +43,20 @@ public sealed class ProcessIconCache : IDisposable
     /// <summary>已排队待提取的路径，避免同一路径反复入队。</summary>
     private readonly ConcurrentDictionary<string, bool> _queued = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 缓存代次：整表清空时 +1。快照侧用它判断「已下发的记录」是否还作数。
+    ///
+    /// 没有它的话，缓存超过 <see cref="MaxEntries"/> 被整体清空后，快照侧
+    /// <c>_iconPathsSent</c> 里那条路径仍记着「已发送」，而缓存里已经没有图标 ——
+    /// <see cref="TryGetDataUrl"/> 由于「失败也返回 true」的语义只能返回空串，
+    /// 于是这个路径**本会话再也不会重发**，UI 上那一行永远停在首字母占位牌。
+    /// 症状是「用久之后部分应用图标消失」，且重启才能恢复。
+    /// </summary>
+    private int _generation;
+
+    /// <summary>当前缓存代次。跨线程读（快照线程每帧比对一次）。</summary>
+    public int Generation => Volatile.Read(ref _generation);
+
     private readonly BlockingCollection<string> _pending = new(new ConcurrentQueue<string>());
     private readonly Thread _worker;
     private volatile bool _disposed;
@@ -102,9 +116,11 @@ public sealed class ProcessIconCache : IDisposable
             {
                 // 超出上限时整体清空重建，避免常驻服务无界增长。只有本线程写 _icons，
                 // 清空与随后的写入之间不会有另一个写者插进来。
+                // 代次 +1 通知快照侧：已下发记录失效，下一条路径要重新下发（见 _generation）。
                 if (_icons.Count >= MaxEntries)
                 {
                     _icons.Clear();
+                    Interlocked.Increment(ref _generation);
                 }
 
                 _icons[path] = ExtractIcon(path);

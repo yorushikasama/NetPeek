@@ -27,8 +27,30 @@
   const FONT_NUM = '"Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace';
   const FONT_SIZE = 11;
 
+  // 主题令牌读取。getComputedStyle 每次调用都会让引擎做一次样式解析，
+  // 而一张图在一次 line/bars 里要读 5–8 个令牌、主窗每秒至少画两张（带宽图 +
+  // 选中行曲线），加上 30 天柱图 —— 每秒几十次是纯白付的开销。
+  //
+  // 只缓存「一次绘制内的多次读取」：缓存的生命周期到下一次 setOption 结束，
+  // 跨帧不复用。换肤、跟随壁纸重算、`<html>` 的主题过渡窗口都可能在一帧之间
+  // 改变变量值，跨帧缓存会让图继续用旧色画 —— 那正是「一半换了一半没换」的观感。
+  let cssVarCache = null;
   function cssVar(name) {
-    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    if (!cssVarCache) cssVarCache = new Map();
+    if (cssVarCache.has(name)) return cssVarCache.get(name);
+    let v = '';
+    try {
+      v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    } catch {
+      v = ''; // 单测沙箱里没有 documentElement
+    }
+    cssVarCache.set(name, v);
+    return v;
+  }
+
+  /** 一帧绘制结束：丢掉令牌缓存，下一帧重新取（理由见 cssVar）。 */
+  function endFrame() {
+    cssVarCache = null;
   }
 
   // 把 #rrggbb 转 rgba()，用于渐变填充、悬浮卡、指针阴影。
@@ -140,7 +162,12 @@
   function setShape(entry, key, option) {
     const structural = entry.key !== key;
     entry.key = key;
-    entry.chart.setOption(option, { notMerge: structural });
+    try {
+      entry.chart.setOption(option, { notMerge: structural });
+    } finally {
+      // 无论成功与否都要丢：option 已经把所有令牌读成字面量交给 ECharts 了。
+      endFrame();
+    }
   }
 
   // ---------- 公共的坐标轴 / 悬浮卡片段 ----------
