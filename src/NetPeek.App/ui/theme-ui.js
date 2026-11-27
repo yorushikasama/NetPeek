@@ -1,8 +1,14 @@
 // 外观（皮肤）交互层。皮肤 = 整套 17 键 token 的预设包，结构与布局不变。
 //
-// 界面分三块（index.html 设置屏 · 外观分区）：
-//   1. skinCards：四张内置皮肤卡（朴素 / 浅色 / 琥珀 / 跟随背景图），点卡即切；
-//   2. imageSkinBlock：「跟随背景图」专属 —— 选图、取色、三滑块（不透明/模糊/压暗）、AI 取色；
+// 概念分工：皮肤只管「配色跟谁走」，壁纸在「背景」分区选 —— 选壁纸即自动切到
+// 「跟随背景图」皮肤；反过来，选壁纸不需要先去皮肤分区点卡片（旧版就是这个
+// 反向门槛：背景分区在非跟随皮肤下整块隐藏，用户被迫先点卡片再折回来）。
+//
+// 界面分三块：
+//   1. skinCards：四张内置皮肤卡（朴素 / 浅色 / 琥珀 / 跟随背景图）。跟随卡是
+//      「状态槽」：有壁纸才是可用皮肤，无壁纸时点击直接跳到背景分区选图；
+//   2. imageSkinBlock：背景分区的壁纸块（选图 / 内置壁纸常显）+ 调参块
+//      （显示方式、取色、滑杆、AI，按「是否已设壁纸」显隐，不看当前皮肤）；
 //   3. customSkinBlock：自定义编辑器 —— 在当前生效颜色上改单键、当场预览、命名另存。
 //
 // 状态结构（theme.js defaultState，与 Rust 持久化的 JSON 一致）：
@@ -10,7 +16,7 @@
 //   skin: 'plain'|'light'|'amber'|'image'|自定义名,
 //   backgroundImage, panelOpacity, bgBlur, scrim,
 //   imageDraft: { tokens, source }, custom: { tokens } | null,
-//   themes: { name: { name, tokens } }, ai: { provider, consented }
+//   themes: { name: { name, tokens } }, ai: { provider, profiles, consented }
 // }
 
 (function () {
@@ -31,6 +37,8 @@
   const els = {
     skinCards: Array.from(document.querySelectorAll('#skinCards .skin-card')),
     imageSkinBlock: $('imageSkinBlock'),
+    bgTuneBlock: $('bgTuneBlock'),
+    imageCardHint: $('imageSkinCardHint'),
     customSkinBlock: $('customSkinBlock'),
     followSystem: $('followSystem'),
     followSystemWrap: $('followSystemWrap'),
@@ -48,10 +56,19 @@
     bgBrightness: $('bgBrightness'),
     bgBrightnessValue: $('bgBrightnessValue'),
     aiSection: $('aiSection'),
+    aiPreset: $('aiPreset'),
+    aiProtocol: $('aiProtocol'),
+    aiAuthRow: $('aiAuthRow'),
+    aiAuthHeader: $('aiAuthHeader'),
     aiEndpoint: $('aiEndpoint'),
+    aiFullUrl: $('aiFullUrl'),
+    aiUrlPreview: $('aiUrlPreview'),
     aiApiKey: $('aiApiKey'),
     aiModel: $('aiModel'),
+    aiFetchModels: $('aiFetchModels'),
+    aiModelList: $('aiModelList'),
     aiConsent: $('aiConsent'),
+    aiTest: $('aiTest'),
     aiGenerate: $('aiGenerate'),
     aiStatus: $('aiStatus'),
     presets: Array.from(document.querySelectorAll('[data-preset]')),
@@ -79,6 +96,12 @@
     wrapOpValue: $('wrapOpValue'),
   };
   SWATCH_IDS.forEach((id) => { els[id] = $(id); });
+
+  // 供应商 / 协议下拉的选项来自 theme.js 的同一张表。必须在这里同步填好：
+  // select-menu.js 紧接着本文件加载，它只在升级那一刻读一次 options
+  for (const [select, list] of [[els.aiPreset, T.AI_PRESETS], [els.aiProtocol, T.AI_PROTOCOLS]]) {
+    for (const item of list) select.add(new Option(item.label, item.id));
+  }
 
   let state = null;
   let storage = null;
@@ -146,10 +169,15 @@
     return !!bg;
   }
 
+  let applySeq = 0;
   async function applyCurrent() {
+    const seq = ++applySeq;
     const skin = T.resolveSkin(state);
     const bg = await resolveBgUrl(skin.background || '');
+    if (seq !== applySeq || skin.background !== T.resolveSkin(state).background) return;
     bgDataUrl = bg;
+    updateBgThumb();
+    syncAiGate();
     const lightSkin = T.isLightSkin(skin.tokens);
     syncDirectionLabels(lightSkin);
     // 上屏用加固后的表，其余一切（透镜反解、守卫、色板、广播）仍用原始表。
@@ -180,8 +208,12 @@
     // 弱字阶问题（text3 在合成面上只有 Lc 20–23）原样搬到小窗上。
     broadcastTokens(harden.tokens);
     if (state.skin === 'image') {
-      els.bgStatus.textContent = bg ? '已设置背景图' : '未设置背景（使用面板底色）';
-      els.bgStatus.className = 'note truncate';
+      // 跟随皮肤下的状态行归 applyCurrent 管：具体动作（选图 / 换壁纸）的消息
+      // 在动作流程末尾写入，不会在半路被这里的稳态文案覆盖。
+      // 第三种状态是「配置在、图读不出来」（落盘文件被删 / 迁移后路径失效）：
+      // 调参块还在（配置算数），但要说清眼前这块底色是面板底而不是壁纸。
+      setBgStatus(bg ? '已设置壁纸，配色跟随生成'
+        : (state.backgroundImage ? '壁纸读取失败，暂用面板底色；可重新选择或移除后重试' : '未设置壁纸。选择后配色自动跟随。'));
     }
   }
 
@@ -306,21 +338,53 @@
 
   // ---------- 皮肤卡 ----------
 
+  // 背景状态行的稳态文案。跟随皮肤下由 applyCurrent / 动作流程接管，这里只管
+  // 另外两种：未设壁纸（引导选图）、有壁纸但当前皮肤不跟随（说明怎么生效）。
+  function syncBgStatus() {
+    if (state.skin === 'image') return;
+    if (!state.backgroundImage) setBgStatus('未设置壁纸。选择后配色自动跟随。');
+    else setBgStatus('壁纸已就绪；当前皮肤不跟随壁纸，选中「跟随背景图」后生效。');
+  }
+
+  function setBgStatus(text, cls = 'note truncate') {
+    els.bgStatus.textContent = text;
+    els.bgStatus.className = cls;
+  }
+
   function renderSkinCards() {
     els.skinCards.forEach((card) => {
       const on = state.skin === card.dataset.skin;
       card.classList.toggle('is-on', on);
       card.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
-    els.imageSkinBlock.hidden = state.skin !== 'image';
+    // 「跟随背景图」卡是状态槽：卡片副标题报告当前能不能跟随，而不是永远
+    // 写着「由图片取色生成」—— 没壁纸的用户看那行字不知道下一步在哪。
+    if (els.imageCardHint) {
+      els.imageCardHint.textContent = state.backgroundImage
+        ? '由图片取色生成'
+        : '未设置壁纸 · 点击前往选择';
+    }
+    // 调参块跟着「是否已设壁纸」走，不跟着当前皮肤走：壁纸是背景分区的主入口，
+    // 选了壁纸（不管从哪个皮肤过来）就当场把参数亮出来；切走皮肤时壁纸配置保留，
+    // 参数也留着，切回来不用重新理解一遍。
+    els.bgTuneBlock.hidden = !state.backgroundImage;
     els.imageSkinBlock.classList.toggle('is-on', state.skin === 'image');
     // 编辑自定义草稿 / 选中另存皮肤时，四张内置卡没有一张亮着 —— 「我在哪」
     // 丢了。把「编辑中」的亮框挪到自定义块上，另存的哪张在列表里有选中态。
     const editingCustom = state.skin === 'custom' || !!(state.themes && state.themes[state.skin]);
     els.customSkinBlock.classList.toggle('is-on', editingCustom);
+    syncBgStatus();
   }
 
   async function selectSkin(id) {
+    // 「跟随背景图」的输入（壁纸）在背景分区：没有壁纸时它不是一个可用的皮肤，
+    // 点卡片不选出一套空配色，直接带用户过去 —— 选完壁纸会自动切回这个皮肤。
+    if (id === 'image' && !state.backgroundImage) {
+      const nav = document.querySelector('#settingsNav [data-sec="background"]');
+      if (nav) nav.click();
+      return;
+    }
+    if (state.skin !== id) cancelAiPalette();
     state.skin = id;
     renderSkinCards();
     if (id === 'image') {
@@ -344,14 +408,15 @@
   // 就是看不见的字（实测最差对比度 1.0x）。
   async function ensureImageDraft() {
     if (state.skin !== 'image' || !state.backgroundImage) return;
-    if (!stdImage) {
+    if (!stdImage && !wallpaperLoading) {
+      const seq = wallpaperSeq;
       const bg = await resolveBgUrl(state.backgroundImage);
       if (!bg) return;
-      const img = await loadImageData(bg);
-      if (!img) return;
-      bgDataUrl = bg;
-      stdImage = img;
+      const loaded = await loadImageData(bg);
+      if (!loaded || seq !== wallpaperSeq || state.skin !== 'image') return;
+      ({ data: stdImage, element: stdImgEl } = loaded);
     }
+    if (!stdImage) return;
     if (!state.imageDraft) {
       state.imageDraft = {
         tokens: T.tokensFromImage(stdImage, stdImgEl, state.imageMode),
@@ -363,6 +428,22 @@
       // 旧版草稿没有色板（强调色点选是后加的）：图像已在内存里就顺手补一份
       state.imageDraft.palette = T.extractImagePalette(stdImage, stdImgEl);
     }
+  }
+
+  let wallpaperSeq = 0;
+  let wallpaperLoading = false;
+
+  function beginWallpaperChange() {
+    wallpaperLoading = true;
+    cancelAiPalette();
+    syncAiGate();
+    return ++wallpaperSeq;
+  }
+
+  function finishWallpaperChange(seq) {
+    if (seq !== wallpaperSeq) return;
+    wallpaperLoading = false;
+    syncAiGate();
   }
 
   // ---------- 背景图（image 皮肤） ----------
@@ -412,8 +493,7 @@
           // 顺带留一句已加载的元素引用：ColorThief 从可绘制元素取样，
           // ImageData 喂不进它的 canvas 路径。取色失败时 tokensFromImage
           // 自己会走平均色回落，这里不需要为它做额外兜底。
-          stdImgEl = img;
-          resolve(ctx.getImageData(0, 0, w, h));
+          resolve({ data: ctx.getImageData(0, 0, w, h), element: img });
         } catch {
           // getContext 返回 null、drawImage / getImageData 抛错（画布被污染、解码边缘
           // 情况）时必须 resolve，否则上游 await 永久挂起（ensureImageDraft /
@@ -457,7 +537,7 @@
     els.palRow.replaceChildren();
     if (!pal.length) return;
     const frag = document.createDocumentFragment();
-    const tokens = T.resolveSkin(state).tokens;
+    const tokens = state.imageDraft.tokens;
     for (const c of pal) {
       const b = document.createElement('button');
       b.type = 'button';
@@ -477,9 +557,10 @@
 
   async function pickAccent(hex) {
     if (!state.imageDraft || !/^#[0-9a-f]{6}$/i.test(hex || '')) return;
-    const tokens = T.resolveSkin(state).tokens;
+    const tokens = state.imageDraft.tokens;
     const accent = T.ensureContrast(hex, tokens.panel);
     if (accent.toLowerCase() === String(tokens.accent || '').toLowerCase()) return;
+    cancelAiPalette();
     // accent 是核心键：塞回 core 重新派生，派生键（selBar / accentInk）跟着走。
     // 走 tightRamp —— 这是背景图皮肤，字阶必须用收紧后的混比重算，否则换个
     // 强调色会把之前收紧的字阶退回默认档（同一个草稿两套混比，颜色自相矛盾）。
@@ -487,7 +568,7 @@
       T.expandTokens({ ...T.coreOf(tokens), accent }, { tightRamp: true }));
     renderPalette();
     await applyCurrent();
-    fillSwatches(state.imageDraft.tokens);
+    fillSwatches(currentTokens());
     schedulePersist();
   }
 
@@ -725,35 +806,270 @@
   // 内置壁纸走相对路径直接交给 CSS，不落盘、不转 data URL：它本来就在安装目录里，
   // 复制一份到 app data 只是白占空间。取色仍要 ImageData，所以照样 load 一次。
   async function useWallpaper(w) {
+    const seq = beginWallpaperChange();
     state.backgroundImage = w.src;
-    bgDataUrl = w.src;
-    stdImage = await loadImageData(w.src);
-    updateBgThumb();
-    els.bgStatus.textContent = `已使用内置壁纸「${w.name}」`;
-    els.bgStatus.className = 'note truncate';
-    syncAiGate();
-    await runImageColor();
-    syncBackdropGuard();
-    renderWallpapers();
-    schedulePersist();
+    state.skin = 'image';
+    state.imageDraft = null;
+    stdImage = stdImgEl = null;
+    try {
+      const loaded = await loadImageData(w.src);
+      if (seq !== wallpaperSeq) return;
+      stdImage = loaded?.data ?? null;
+      stdImgEl = loaded?.element ?? null;
+      renderSkinCards();
+      if (stdImage) await runImageColor();
+      else await applyCurrent();
+      if (seq !== wallpaperSeq) return;
+      syncBackdropGuard();
+      renderWallpapers();
+      setBgStatus(`已使用内置壁纸「${w.name}」，配色自动跟随`);
+      schedulePersist();
+    } finally {
+      finishWallpaperChange(seq);
+    }
   }
 
   // ---------- AI 取色 ----------
 
+  let aiTestJob = null;
+  let aiModelsJob = null;
+  let aiPaletteJob = null;
+  let aiModelIds = [];
+
   function syncAiGate() {
-    // 未勾选授权 / 无背景图时「生成并应用」是 disabled 态，不是点了报错
-    els.aiGenerate.disabled = !els.aiConsent.checked || !bgDataUrl;
+    els.aiGenerate.disabled = !els.aiConsent.checked || state.skin !== 'image' ||
+      wallpaperLoading || !bgDataUrl || !!aiPaletteJob;
+  }
+
+  function cancelAiPalette() {
+    if (!aiPaletteJob) return;
+    aiPaletteJob = null;
+    setAiStatus('', null);
+    syncAiGate();
+  }
+
+  function invalidateAiProvider(clearModels) {
+    aiTestJob = aiModelsJob = null;
+    els.aiTest.disabled = els.aiFetchModels.disabled = false;
+    if (clearModels) aiModelIds = [];
+    cancelAiPalette();
+    setAiStatus('', null);
+    renderModelList();
+  }
+
+  function setAiStatus(text, kind) {
+    els.aiStatus.textContent = text;
+    els.aiStatus.className = kind ? `note is-${kind}` : 'note';
+  }
+
+  const presetOf = (id) => T.AI_PRESETS.find((p) => p.id === id) || T.AI_PRESETS[0];
+  const protocolOf = (id) => T.AI_PROTOCOLS.find((p) => p.id === id) || T.AI_PROTOCOLS[0];
+
+  function endpointOrigin(endpoint) {
+    try { return new URL(endpoint).origin; } catch { return null; }
+  }
+
+  // 表单 → state.ai.provider，并把这份记进当前预设的 profile
+  function readAiForm() {
+    const prev = state.ai.provider;
+    const prov = {
+      preset: prev.preset,
+      protocol: els.aiProtocol.value,
+      authHeader: els.aiAuthHeader.value,
+      endpoint: els.aiEndpoint.value.trim(),
+      fullUrl: els.aiFullUrl.checked,
+      apiKey: els.aiApiKey.value.trim(),
+      model: els.aiModel.value.trim(),
+    };
+    // 路径调整保留同源凭据；更换 URL 协议、主机或端口时不带走旧 Key。
+    if (prov.endpoint !== prev.endpoint &&
+        endpointOrigin(prev.endpoint) !== endpointOrigin(prov.endpoint)) {
+      prov.apiKey = els.aiApiKey.value = '';
+    }
+    state.ai.provider = prov;
+    state.ai.profiles[prov.preset] = { ...prov };
+    const connectionChanged = ['protocol', 'authHeader', 'endpoint', 'fullUrl', 'apiKey']
+      .some((key) => prov[key] !== prev[key]);
+    if (connectionChanged || prov.model !== prev.model) invalidateAiProvider(connectionChanged);
+    return prov;
+  }
+
+  // state.ai.provider → 表单
+  function fillAiForm() {
+    const prov = state.ai.provider;
+    els.aiPreset.value = prov.preset;
+    els.aiProtocol.value = prov.protocol;
+    els.aiAuthHeader.value = prov.authHeader;
+    els.aiEndpoint.value = prov.endpoint;
+    els.aiFullUrl.checked = !!prov.fullUrl;
+    els.aiApiKey.value = prov.apiKey;
+    els.aiModel.value = prov.model;
+    syncAiHints();
+  }
+
+  // 占位符跟着协议走：协议定了，该填什么样的地址也就定了
+  function syncAiHints() {
+    const proto = protocolOf(els.aiProtocol.value);
+    const preset = presetOf(els.aiPreset.value);
+    els.aiEndpoint.placeholder = els.aiFullUrl.checked ? '完整请求地址，原样使用' : proto.hint;
+    els.aiApiKey.placeholder = preset.local ? '本地模型可留空' : 'sk-…';
+    els.aiModel.placeholder = '支持图片输入的模型；不确定时点「获取列表」';
+    // 只有 Anthropic 协议要挑鉴权头：官方认 x-api-key，部分兼容端点只认 Bearer
+    els.aiAuthRow.hidden = proto.id !== 'anthropic';
+    scheduleUrlPreview();
+  }
+
+  // 换预设：先把当前这家存进 profiles，再取目标那家上次填过的；从没填过就用预设的协议与地址。
+  // Key 不跨家带——把 A 家的 Key 发到 B 家的地址，等于把它交给 B 家
+  function switchPreset(id) {
+    readAiForm();
+    const preset = presetOf(id);
+    const saved = state.ai.profiles[id];
+    state.ai.provider = {
+      ...T.defaultAiProvider(), protocol: preset.protocol || 'openai_chat',
+      endpoint: preset.endpoint, ...saved, preset: id,
+    };
+    fillAiForm();
+    invalidateAiProvider(true);
+  }
+
+  // 「实际请求地址」预览：拼接在 Rust 里做（与真实请求同一个函数），防抖后取一次
+  let urlPreviewTimer = 0;
+  let urlPreviewSeq = 0;
+  function scheduleUrlPreview() {
+    clearTimeout(urlPreviewTimer);
+    const seq = ++urlPreviewSeq;
+    urlPreviewTimer = setTimeout(async () => {
+      if (!els.aiEndpoint.value.trim()) {
+        els.aiUrlPreview.textContent = '';
+        return;
+      }
+      let text;
+      try {
+        text = '请求地址：' + await T.aiResolveUrl(state.ai.provider);
+      } catch (err) {
+        text = errText(err);
+      }
+      if (seq === urlPreviewSeq) els.aiUrlPreview.textContent = text;
+    }, 200);
+  }
+
+  // invoke 失败时 reject 的是 Rust 返回的字符串，不是 Error
+  const errText = (err) => String(err && err.message ? err.message : err);
+
+  async function runAiTest() {
+    const provider = readAiForm();
+    aiTestJob = provider;
+    schedulePersist();
+    els.aiTest.disabled = true;
+    setAiStatus('正在测试连接…', null);
+    try {
+      const r = await T.aiTest(provider);
+      if (aiTestJob !== provider) return;
+      setAiStatus(`连接成功，耗时 ${r.latencyMs} ms` + (r.reply ? `（模型回复：${r.reply}）` : ''), 'ok');
+    } catch (err) {
+      if (aiTestJob === provider) setAiStatus(`连接失败：${errText(err)}`, 'error');
+    } finally {
+      if (aiTestJob === provider) {
+        aiTestJob = null;
+        els.aiTest.disabled = false;
+      }
+    }
+  }
+
+  async function fetchModels() {
+    const provider = readAiForm();
+    aiModelsJob = provider;
+    els.aiFetchModels.disabled = true;
+    setAiStatus('正在获取模型列表…', null);
+    try {
+      const ids = await T.aiModels(provider);
+      if (aiModelsJob !== provider) return;
+      aiModelIds = ids;
+      setAiStatus(`共 ${aiModelIds.length} 个模型；取色需选支持图片输入的那款`, 'ok');
+    } catch (err) {
+      if (aiModelsJob !== provider) return;
+      aiModelIds = [];
+      setAiStatus(`获取模型列表失败：${errText(err)}`, 'error');
+    } finally {
+      if (aiModelsJob === provider) {
+        aiModelsJob = null;
+        els.aiFetchModels.disabled = false;
+        renderModelList();
+      }
+    }
+  }
+
+  // 列表按模型框里已输入的文字过滤；OpenRouter 这类聚合站动辄几百个，只画前 60 个
+  function renderModelList() {
+    const box = els.aiModelList;
+    box.textContent = '';
+    box.hidden = aiModelIds.length === 0;
+    if (box.hidden) return;
+    const cur = els.aiModel.value.trim();
+    const q = cur.toLowerCase();
+    // 已选中的那个不当过滤词：否则选完列表就只剩它自己
+    const hits = q && !aiModelIds.includes(cur) ? aiModelIds.filter((id) => id.toLowerCase().includes(q)) : aiModelIds;
+    const LIMIT = 60;
+    for (const id of hits.slice(0, LIMIT)) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = id;
+      b.classList.toggle('is-on', id === cur);
+      b.addEventListener('click', () => {
+        els.aiModel.value = id;
+        readAiForm();
+        renderModelList();
+        scheduleUrlPreview();
+        schedulePersist();
+      });
+      box.appendChild(b);
+    }
+    if (hits.length === 0 || hits.length > LIMIT) {
+      const n = document.createElement('span');
+      n.className = 'note';
+      n.textContent = hits.length === 0 ? '没有匹配的模型' : `还有 ${hits.length - LIMIT} 个，输入关键字缩小范围`;
+      box.appendChild(n);
+    }
+  }
+
+  // 发给模型的是缩略图（授权文案就是这么写的）：落盘的背景最大 2560px，原样发既慢又费 token，
+  // 有的端点还限单图大小。取色用不到这么多细节，长边 1024 足够
+  function aiThumbnail(dataUrl) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const MAX = 1024;
+          const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL('image/jpeg', 0.85));
+        } catch {
+          resolve(dataUrl);
+        }
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
   }
 
   async function runAi() {
-    els.aiStatus.textContent = 'AI 生成中…';
-    els.aiStatus.className = 'note';
+    if (els.aiGenerate.disabled) return;
+    const provider = readAiForm();
+    const job = { background: state.backgroundImage, url: bgDataUrl };
+    aiPaletteJob = job;
+    syncAiGate();
+    const isCurrent = () => aiPaletteJob === job && state.ai.consented && state.skin === 'image' &&
+      state.backgroundImage === job.background && bgDataUrl === job.url;
+    setAiStatus('AI 生成中…', null);
     try {
-      const res = await T.aiGenerate({
-        endpoint: els.aiEndpoint.value.trim(),
-        apiKey: els.aiApiKey.value.trim(),
-        model: els.aiModel.value.trim(),
-      }, bgDataUrl);
+      const image = await aiThumbnail(job.url);
+      if (!isCurrent()) return;
+      const res = await T.aiGenerate(provider, image);
+      if (!isCurrent()) return;
       // 新格式（9 核心键）直接进派生管线；旧格式（10 键带 border/muted）走迁移归一。
       // tightRamp：AI 给的也是背景图皮肤的表面色，字阶同样要按收紧混比派生，
       // 否则「标准取色」与「AI 取色」两条路会给出两套字阶深度。
@@ -761,7 +1077,7 @@
       const tokens = raw.accent && !raw.border
         ? T.validateSkin(T.expandTokens(raw, { tightRamp: true }))
         : T.validateSkin(T.convertLegacyTokens(raw));
-      state.imageDraft = { tokens, source: 'ai', rev: T.DERIVE_REV };
+      state.imageDraft = { tokens, source: 'ai', rev: T.DERIVE_REV, palette: state.imageDraft?.palette };
       // AI 给的面板不透明度 / 模糊半径同步回滑块，所见即所存
       state.panelOpacity = T.clamp(res.panelOpacity, T.MIN_PANEL_OP, 1);
       state.bgBlur = Math.round(T.clamp(res.blur, 0, 60));
@@ -772,13 +1088,21 @@
       // 落位前过一遍守卫，不达标会被补偿/抬升并给出提示
       syncBackdropGuard();
       await applyCurrent();
+      if (!isCurrent()) return;
       fillSwatches(tokens);
-      els.aiStatus.textContent = '已应用；可在下方调整并另存为自定义皮肤';
-      els.aiStatus.className = 'note is-ok';
+      renderPalette();
+      setAiStatus('已应用；可在下方调整并另存为自定义皮肤', 'ok');
+      schedulePersist();
     } catch (err) {
-      els.aiStatus.textContent = `AI 生成失败（${err.message}），已回退本地取色`;
-      els.aiStatus.className = 'note is-error';
+      if (!isCurrent()) return;
+      setAiStatus(`AI 生成失败（${errText(err)}），已回退本地取色`, 'error');
       await runImageColor();
+      if (isCurrent()) schedulePersist();
+    } finally {
+      if (aiPaletteJob === job) {
+        aiPaletteJob = null;
+        syncAiGate();
+      }
     }
   }
 
@@ -1028,65 +1352,78 @@
 
   els.bgPick.addEventListener('click', () => els.bgFile.click());
 
-  // 选图落地管线：规范化 → 落盘 → 重取色 → 刷新守卫与选中态。
-  async function useBackgroundImage(dataUrl, okText) {
+  // 选图落地管线：规范化 → 落盘 → 切跟随皮肤 → 重取色 → 刷新守卫与选中态。
+  async function useBackgroundImage(dataUrl, okText, seq) {
     try {
-      // 旧版「面板不透明度地板」会把滑杆钳在 0.92–1.00（透镜上线前地板最高能算到
-      // 0.97），那个时代留下的近实心值会让新选的图完全看不见（用户实测：图已应用
-      // 却以为没生效）。选新图时检测到这段历史值就回到默认 0.45 —— 透镜接手后
-      // 0.45 就「底图看得见 + 字读得清」，不必再用近实心面板换可读性。
-      // 阈值留在 0.9：0.7–0.9 可能是用户自己挑的档，不该被这里悄悄改掉
-      // （那一档的归位交给 migrateState 的一次性 opRev 规则）。
+      const normalized = await normalizeBackground(dataUrl);
+      if (seq !== wallpaperSeq) return;
+      const path = await storage.saveBackground(normalized);
+      const loaded = await loadImageData(normalized);
+      if (seq !== wallpaperSeq) return;
       if ((state.panelOpacity ?? 0) >= 0.9) {
         state.panelOpacity = 0.45;
         els.opacity.value = '0.45';
       }
-      const normalized = await normalizeBackground(dataUrl);
-      // 落盘到应用数据目录，避免配置 JSON 无限膨胀
-      state.backgroundImage = await storage.saveBackground(normalized);
-      bgDataUrl = normalized;
-      stdImage = await loadImageData(normalized);
-      updateBgThumb();
-      els.bgStatus.textContent = okText;
-      els.bgStatus.className = 'note truncate';
-      syncAiGate();
-      await runImageColor();
+      state.backgroundImage = path;
+      state.skin = 'image';
+      state.imageDraft = null;
+      stdImage = loaded?.data ?? null;
+      stdImgEl = loaded?.element ?? null;
+      renderSkinCards();
+      if (stdImage) await runImageColor();
+      else await applyCurrent();
+      if (seq !== wallpaperSeq) return;
       syncBackdropGuard();
-      renderWallpapers();   // 换成自选图后，内置壁纸的选中态要撤掉
+      renderWallpapers();
+      setBgStatus(okText);
       schedulePersist();
-      return true;
     } catch (err) {
-      els.bgStatus.textContent = `背景加载失败：${err.message}`;
-      els.bgStatus.className = 'note is-error';
-      return false;
+      if (seq === wallpaperSeq) setBgStatus(`背景加载失败：${err.message}`, 'note is-error');
+    } finally {
+      finishWallpaperChange(seq);
     }
   }
 
   els.bgFile.addEventListener('change', async () => {
     const file = els.bgFile.files[0];
     if (!file) return;
-    const dataUrl = await new Promise((res) => {
-      const fr = new FileReader();
-      fr.onload = () => res(fr.result);
-      fr.readAsDataURL(file);
-    });
-    await useBackgroundImage(dataUrl, `已选择 ${file.name}`);
+    const seq = beginWallpaperChange();
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result);
+        fr.onerror = () => reject(fr.error);
+        fr.readAsDataURL(file);
+      });
+      if (seq === wallpaperSeq) await useBackgroundImage(dataUrl, `已选择 ${file.name}，配色自动跟随`, seq);
+    } catch (err) {
+      if (seq === wallpaperSeq) setBgStatus(`背景加载失败：${err.message}`, 'note is-error');
+    } finally {
+      finishWallpaperChange(seq);
+    }
   });
 
   els.bgClear.addEventListener('click', async () => {
+    // 移除壁纸即撤掉跟随配色：当前正是跟随皮肤时回落朴素，别停在一张
+    // 「没有壁纸的跟随皮肤」上（那只是 plain 的别名）。壁纸配置本身清空，
+    // 「保留壁纸换皮肤」走皮肤卡切换，不走移除。
+    const wasImageSkin = state.skin === 'image';
+    const seq = beginWallpaperChange();
     state.backgroundImage = '';
     state.imageDraft = null;
     bgDataUrl = '';
     stdImage = null;
     stdImgEl = null;
-    updateBgThumb();
-    els.bgStatus.textContent = '未设置背景（使用面板底色）';
-    els.bgStatus.className = 'note truncate';
-    syncAiGate();
+    if (wasImageSkin) state.skin = 'plain';
+    renderSkinCards();
     await applyCurrent();
+    if (seq !== wallpaperSeq) return;
+    finishWallpaperChange(seq);
     fillSwatches(currentTokens());
+    renderPalette();
     syncBackdropGuard();
     renderWallpapers();
+    setBgStatus(wasImageSkin ? '已移除壁纸，配色恢复默认' : '未设置壁纸。选择后配色自动跟随。');
     schedulePersist();
   });
 
@@ -1115,6 +1452,7 @@
 
   els.aiConsent.addEventListener('change', () => {
     state.ai.consented = els.aiConsent.checked;
+    if (!state.ai.consented) cancelAiPalette();
     syncAiGate();
     schedulePersist();
   });
@@ -1133,6 +1471,7 @@
     els.imageModeSeg.addEventListener('click', async (e) => {
       const b = e.target.closest('button[data-mode]');
       if (!b || !state || state.imageMode === b.dataset.mode) return;
+      cancelAiPalette();
       state.imageMode = b.dataset.mode;
       renderImageMode();
       if (stdImage) {
@@ -1184,14 +1523,29 @@
     (mq.addEventListener || mq.addListener).call(mq, 'change', onSystemFlip);
   }
 
-  els.aiGenerate.addEventListener('click', () => {
-    state.ai.provider = {
-      endpoint: els.aiEndpoint.value.trim(),
-      apiKey: els.aiApiKey.value.trim(),
-      model: els.aiModel.value.trim(),
-    };
-    runAi().then(persist);
+  els.aiGenerate.addEventListener('click', runAi);
+  els.aiTest.addEventListener('click', runAiTest);
+  els.aiFetchModels.addEventListener('click', fetchModels);
+  els.aiPreset.addEventListener('change', () => {
+    switchPreset(els.aiPreset.value);
+    schedulePersist();
   });
+  // 协议 / 完整 URL / 鉴权头：改完要换占位符、重算预览地址
+  for (const el of [els.aiProtocol, els.aiFullUrl, els.aiAuthHeader]) {
+    el.addEventListener('change', () => {
+      readAiForm();
+      syncAiHints();
+      schedulePersist();
+    });
+  }
+  for (const el of [els.aiEndpoint, els.aiApiKey, els.aiModel]) {
+    el.addEventListener('input', () => {
+      readAiForm();
+      if (el === els.aiModel) renderModelList();
+      if (el !== els.aiApiKey) scheduleUrlPreview(); // Key 不影响地址，不必为它算预览
+      schedulePersist();
+    });
+  }
 
   // 预设按钮：把内置皮肤整套倒进编辑器草稿，再逐键微调
   els.presets.forEach((b) => {
@@ -1252,9 +1606,7 @@
       state = boot.state;
       storage = boot.storage;
 
-      els.aiEndpoint.value = state.ai.provider.endpoint || '';
-      els.aiApiKey.value = state.ai.provider.apiKey || '';
-      els.aiModel.value = state.ai.provider.model || '';
+      fillAiForm();
       els.aiConsent.checked = !!state.ai.consented;
       els.followSystem.checked = !!state.followSystem;
       pushSliders();

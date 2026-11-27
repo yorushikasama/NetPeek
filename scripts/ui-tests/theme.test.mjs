@@ -1009,7 +1009,7 @@ section('能量球的几何：正圆 + 三处尺寸同源');
   ok(kf !== null, 'mini.css：有波形流动关键帧 orb-wave-a');
   if (kf) {
     ok(/translateX/.test(kf[1]),
-      '关键帧位移走 translateX（动 transform 才在合成层上跑，不触发重排）');
+      '关键帧位移走 translateX（波形整体平移，不改路径几何）');
   }
   ok(/\.orb-wave-track\s*\{[\s\S]*?animation:\s*orb-wave-a/.test(miniCss),
     'mini.css：轨道带 animation（静态波形读不出「在流」）');
@@ -1020,6 +1020,16 @@ section('能量球的几何：正圆 + 三处尺寸同源');
     "mini.js：--level 写在 .orb（共同祖先）上，液柱与波形都要读它");
   ok(/\.orb-wave[^>]*\{\s*animation:\s*none|\.orb-wave-track\s*\{\s*animation:\s*none/.test(miniCss),
     'mini.css：reduced-motion 下液面停动（常驻动画必须能关）');
+  // 空闲时停：SVG <g> 上的 transform 动画不走合成器，实测每秒 ~50 次重排，
+  // 而小窗绝大多数时间挂在桌面上没有流量。球空 / 暂停 / 收进托盘都该停住
+  ok(/\.orb\.is-still\s+\.orb-wave-track\s*\{\s*animation-play-state:\s*paused/.test(miniCss),
+    'mini.css：is-still 时液面暂停（用 play-state，恢复时不跳回起点）');
+  ok(/function syncWave\(pct\)[\s\S]{0,400}?pct === 0[\s\S]{0,80}?is-paused/.test(miniJs),
+    'mini.js：水位为 0 或暂停时置 is-still');
+  ok(/function setLevel[\s\S]{0,300}?syncWave\(pct\)/.test(miniJs),
+    'mini.js：每次写水位都同步一次液面动静（断线 setLevel(0) 也走这里）');
+  ok(/winHidden\)\s*els\.orb\.classList\.add\('is-still'\)/.test(miniJs),
+    'mini.js：收进托盘时液面停（隐藏的 WebView2 不保证暂停 CSS 动画）');
 
 
 }
@@ -1081,6 +1091,32 @@ section('小窗同步主窗按壁纸计算的面板地板');
     'mini.js：有图消费主窗地板，无图主动清零旧值');
   ok(!/setProperty\('--panel-op-floor',\s*'0'\);\s*\n\s*root\.style\.setProperty\('--bg-blur'/.test(miniJs),
     'mini.js：不再在有图路径把主窗地板写死为 0');
+}
+
+section('背景分区是主入口：选壁纸即生效，不要求先切皮肤');
+{
+  const UI = path.resolve(HERE, '../../src/NetPeek.App/ui');
+  const themeUi = fs.readFileSync(path.join(UI, 'theme-ui.js'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(UI, 'index.html'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(UI, 'styles.css'), 'utf8');
+
+  // 旧版的门槛：壁纸块按皮肤整块显隐，用户必须先去皮肤分区点「跟随背景图」
+  // 再折回背景分区，被当成缺陷报上来。这几条钉住反转后的依赖 —— 壁纸是主入口，
+  // 皮肤卡只是状态槽。
+  ok(!/imageSkinBlock\.hidden\s*=/.test(themeUi),
+    'theme-ui.js：壁纸块不再按皮肤整块显隐');
+  ok(/bgTuneBlock\.hidden\s*=\s*!state\.backgroundImage/.test(themeUi),
+    'theme-ui.js：调参块按「是否已设壁纸」显隐，不看当前皮肤');
+  ok(/id === 'image' && !state\.backgroundImage/.test(themeUi),
+    'theme-ui.js：无壁纸点跟随卡不选出一套空配色，直接跳去背景分区');
+  ok(/state\.skin = 'image'/.test(themeUi),
+    'theme-ui.js：选壁纸即切到跟随皮肤（useWallpaper / useBackgroundImage）');
+  ok(/wasImageSkin/.test(themeUi),
+    'theme-ui.js：移除壁纸时跟随皮肤回落朴素');
+  ok(!/bg-needs-skin/.test(indexHtml) && !/bg-needs-skin/.test(stylesCss),
+    '「先去皮肤分区」的死胡同说明连同其门控样式一起撤下');
+  ok(/id="bgTuneBlock"/.test(indexHtml),
+    'index.html：调参块挂在背景分区里');
 }
 
 section('小窗主题共享：贴膜模式也发壁纸 + 底图磨砂与主窗表面对齐');
@@ -1324,6 +1360,32 @@ section('显示方式与背景亮度：迁移与守卫');
   ok(fBright >= f, '提亮后浓度地板不降');
 }
 
+section('壁纸配置与皮肤解耦：切走皮肤不清空壁纸');
+{
+  // 皮肤只决定「配色跟谁走」，壁纸配置跨皮肤保留：设了壁纸再切回朴素试试，
+  // 重启后壁纸还在，切回「跟随背景图」原样恢复。旧版在非跟随皮肤下把壁纸
+  // 与草稿一并抹掉 —— 用户重启后壁纸无声丢失，连提示都没有。
+  const m = T.migrateState({
+    skin: 'plain',
+    backgroundImage: 'wallpapers/wall-1.jpg',
+    imageDraft: { tokens: { ...T.SKINS.plain.tokens }, source: 'standard' },
+    themes: {},
+  });
+  eq(m.backgroundImage, 'wallpapers/wall-1.jpg', '非跟随皮肤不清空壁纸路径');
+  ok(m.imageDraft && m.imageDraft.tokens && m.imageDraft.rev === T.DERIVE_REV,
+    '取色草稿保留且按现行规则归一');
+  // 解耦只影响配置留存，不影响显示：非跟随皮肤的解析结果不铺壁纸
+  eq(T.resolveSkin(m).background, '', '非跟随皮肤不铺壁纸');
+  // 过期规则（rev 落后）的草稿重算到现行版本，而不是带着旧规则的颜色切回去
+  const stale = T.migrateState({
+    skin: 'light',
+    backgroundImage: 'wallpapers/wall-2.jpg',
+    imageDraft: { tokens: { ...T.SKINS.plain.tokens, bg: '#7a1f1f' }, source: 'standard', rev: 0 },
+    themes: {},
+  });
+  ok(stale.imageDraft && stale.imageDraft.rev === T.DERIVE_REV, '过期草稿重算到现行版本');
+}
+
 section('有效深浅上报给后端（§37 托盘原生菜单跟随主题）');
 {
   // 托盘菜单是系统画的 HMENU，只吃「应用是深是浅」这一个进程级开关；
@@ -1499,6 +1561,43 @@ section('覆盖性检查：每个作前景用的令牌都必须有一层可读�
     'selBar 的勾标默认 hidden（豁免理由成立）');
   ok(/\.sel-opt\.is-on\s*\{[^}]*color:\s*var\(--text\)/.test(cssText),
     'selBar 勾标可见时同行文字用 --text（信息不依赖 selBar 的对比度）');
+}
+
+section('AI 供应商：多协议迁移与预设表');
+{
+  // 多协议之前的配置只有 endpoint/apiKey/model，而且只会发 OpenAI Chat。
+  // 迁移后必须还是同一个请求：协议落到 openai_chat，Key 与模型原样留着
+  const old = T.migrateState({
+    skin: 'plain', themes: {},
+    ai: { provider: { endpoint: 'https://open.bigmodel.cn/api/paas/v4/', apiKey: 'sk-old', model: 'glm-x' }, consented: true },
+  });
+  const p = old.ai.provider;
+  eq(p.protocol, 'openai_chat', '老配置的协议是 openai_chat');
+  eq(p.preset, 'zhipu', '按地址认回预设（尾斜杠不影响）');
+  eq(p.apiKey, 'sk-old', 'Key 保留');
+  eq(p.model, 'glm-x', '模型保留');
+  eq(p.fullUrl, false, '补 fullUrl');
+  eq(p.authHeader, 'auto', '补 authHeader');
+  ok(old.ai.profiles && typeof old.ai.profiles === 'object', '补 profiles');
+  eq(old.ai.consented, true, '授权状态保留');
+
+  const unknown = T.migrateState({ skin: 'plain', themes: {}, ai: { provider: { endpoint: 'https://gw.example.com/v1', protocol: 'bogus' } } });
+  eq(unknown.ai.provider.preset, 'custom', '认不出的地址归「自定义」');
+  eq(unknown.ai.provider.protocol, 'openai_chat', '非法协议值回落 openai_chat');
+
+  // 新装默认不预选某一家、不写死模型名
+  const fresh = T.migrateState({ skin: 'plain', themes: {}, ai: { provider: T.defaultAiProvider(), consented: false } });
+  eq(fresh.ai.provider.preset, 'custom', '新装默认「自定义」');
+  eq(fresh.ai.provider.model, '', '新装不写死模型名');
+
+  // 预设表与协议表互相对得上：预设引用的协议必须存在（协议 id 与 ai.rs 的 Protocol 枚举同名）
+  const protoIds = new Set(T.AI_PROTOCOLS.map((x) => x.id));
+  eq([...protoIds].sort().join(','), 'anthropic,gemini_native,openai_chat,openai_responses', '四种协议');
+  for (const pr of T.AI_PRESETS) {
+    if (pr.protocol) ok(protoIds.has(pr.protocol), `预设 ${pr.id} 的协议 ${pr.protocol} 存在`);
+    if (pr.endpoint) ok(/^https:\/\//.test(pr.endpoint) || pr.local, `预设 ${pr.id} 用 https（本地除外）`);
+  }
+  eq(new Set(T.AI_PRESETS.map((x) => x.id)).size, T.AI_PRESETS.length, '预设 id 不重复');
 }
 
 process.exit(report('theme.test'));

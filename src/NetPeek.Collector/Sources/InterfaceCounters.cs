@@ -28,70 +28,152 @@ namespace NetPeek.Collector.Sources;
 /// </summary>
 internal static class InterfaceCounters
 {
-    /// <summary>一次采样到的接口累计字节。值与 <see cref="Read"/> 的实现无关。</summary>
-    internal readonly record struct Sample(long Received, long Sent);
+    /// <summary>
+    /// 一次采样到的接口累计字节。<see cref="Generation"/> 是接口集合的版本号：
+    /// 两次采样的版本不同，说明参与统计的接口 ID 集合发生了变化（插拔网线、连断 VPN），
+    /// 新进集合的接口带着它开机以来的全部累计量，两次采样相减没有意义。
+    /// </summary>
+    internal readonly record struct Sample(long Received, long Sent, int Generation);
+
+    /// <summary>
+    /// 接口列表的兜底刷新周期。正常情况下靠 <see cref="NetworkChange"/> 事件立即刷新，
+    /// 这个周期只防「事件没来」（驱动不发通知、服务会话里订阅失效）：最坏情况下新网卡
+    /// 晚一分钟进入统计，期间它的流量落在「系统/未归因」之外 —— 那本来就是量级参考。
+    /// </summary>
+    private static readonly TimeSpan RefreshInterval = TimeSpan.FromMinutes(1);
+
+    private static readonly Lazy<Cache> Shared = new(() => new Cache(NetworkInterface.GetAllNetworkInterfaces, subscribe: true));
 
     /// <summary>
     /// 读取所有「已连接、非回环」接口的累计收发字节之和。
-    ///
-    /// 每次调用都重新枚举网卡：接口会在运行期增减（插拔网线、连断 VPN、
-    /// 开关虚拟网卡），缓存列表会让差额在切换网络后彻底错乱。
-    /// 枚举本身很轻（本机约十几个接口），每秒一次可忽略。
     ///
     /// 任何异常都返回 null 而不是抛：这是显示用的参考值，拿不到就不显示，
     /// 不该让整帧流量数据跟着失败。调用方见 null 应当**保留上一次的读数**，
     /// 而不是把差额算成 0（那会显示成「全都归因到了」，与事实相反）。
     /// </summary>
-    internal static Sample? Read()
+    internal static Sample? Read() => Shared.Value.Read();
+
+    /// <summary>
+    /// 接口列表缓存。**为什么要缓存**（2026-11-06 实测）：
+    /// <c>GetAllNetworkInterfaces()</c> 不是「很轻的枚举」—— 它走 <c>GetAdaptersAddresses</c>
+    /// 并为每块网卡构造 DNS / DHCP / 网关等属性，本机 10 块网卡单次 150~350 ms CPU。
+    /// 采集服务每秒调一次，光这一项就常驻吃掉约 30% 个核，是服务 CPU 的大头。
+    /// 而真正每秒要的只是字节计数（<c>GetIPStatistics</c>，单块网卡 0.1~2 ms）。
+    ///
+    /// 所以把「挑哪些接口」与「读它们的计数」拆开：挑接口只在网络变化时做
+    /// （<see cref="NetworkChange"/> 的地址变化 / 可用性变化事件，外加兜底周期），
+    /// 每秒只读计数。挑选规则与原来逐秒枚举时完全一样，口径不变。
+    /// </summary>
+    internal sealed class Cache
     {
-        try
+        private readonly Func<NetworkInterface[]> _enumerate;
+        private readonly Func<DateTime> _clock;
+        private readonly object _gate = new();
+        private NetworkInterface[] _selected = Array.Empty<NetworkInterface>();
+        private HashSet<string> _selectedIds = new(StringComparer.Ordinal);
+        private DateTime _selectedAt = DateTime.MinValue;
+        private volatile bool _dirty = true;
+        private int _generation;
+
+        internal Cache(Func<NetworkInterface[]> enumerate, bool subscribe, Func<DateTime>? clock = null)
         {
-            long received = 0;
-            long sent = 0;
-
-            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            _enumerate = enumerate;
+            _clock = clock ?? (() => DateTime.UtcNow);
+            if (subscribe)
             {
-                // 只算真正在通车的接口。下面每条都是实测过的排除理由：
-                // · Loopback：本地代理流量所在，算进来会让差额把回环重复计一遍；
-                // · Down：断开的接口计数是历史值或 0，与「现在」无关；
-                // · Tunnel：VPN 隧道，其流量同时也在物理网卡上计一次，会翻倍；
-                // · 无统计能力的接口（部分虚拟网卡返回空）直接跳过。
-                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                // 虚拟交换机/桥接网卡（Hyper-V vEthernet、WSL、VMware、VirtualBox、Docker、
-                // Npcap Loopback）会把物理网卡的同一份字节再计一遍，抬高「系统/未归因」。
-                // 见 IsVirtualBridge 的取舍说明。
-                if (IsVirtualBridge(ni)) continue;
-
-                IPInterfaceStatistics stats;
                 try
                 {
-                    // 用 GetIPStatistics 而不是 GetIPv4Statistics：后者只计 IPv4，而 ETW 归因
-                    // 侧同时统计 IPv4/IPv6（见 EtwSnapshotSource 的 V6 事件）。两者口径不一致时，
-                    // IPv6 为主的环境里「接口增量 − 进程合计」会经常算成负数而被钳到 0，
-                    // 该显示的系统/未归因流量显示不出来。GetIPStatistics 合计两族，与 ETW 对齐。
-                    stats = ni.GetIPStatistics();
+                    NetworkChange.NetworkAddressChanged += (_, _) => Invalidate();
+                    NetworkChange.NetworkAvailabilityChanged += (_, _) => Invalidate();
                 }
                 catch
                 {
-                    // 单个接口取统计失败（驱动不支持、刚好被拔掉）不影响其余接口。
-                    continue;
+                    // 订阅失败就只剩兜底周期，统计仍然正确，只是新网卡进统计慢一些
                 }
+            }
+        }
 
-                // BytesReceived/Sent 的 CLR 类型是 Int64，4 GB 不会回绕。
-                // 即便如此，调用方仍必须用「增量」而不是绝对值：绝对值只反映
-                // 「这块网卡自开机以来收了多少」，与「本秒的流量」无关。
-                received += stats.BytesReceived;
-                sent += stats.BytesSent;
+        /// <summary>下次读取前重新挑一遍接口。</summary>
+        internal void Invalidate() => _dirty = true;
+
+        internal Sample? Read()
+        {
+            try
+            {
+                NetworkInterface[] selected;
+                int generation;
+                lock (_gate)
+                {
+                    if (_dirty || _clock() - _selectedAt >= RefreshInterval)
+                    {
+                        // 先清标志再枚举：枚举期间来的变化事件会把它重新置上，下一帧再挑一次
+                        _dirty = false;
+                        var refreshed = _enumerate().Where(IsCounted).ToArray();
+                        var ids = refreshed.Select(ni => ni.Id).ToHashSet(StringComparer.Ordinal);
+                        if (!_selectedIds.SetEquals(ids)) _generation++;
+                        _selectedIds = ids;
+                        _selected = refreshed; // 即使 ID 相同，也用本次枚举的对象读取计数
+                        _selectedAt = _clock();
+                    }
+                    selected = _selected;
+                    generation = _generation;
+                }
+                return Sum(selected, generation);
+            }
+            catch
+            {
+                // 枚举本身失败：下一帧重试，不要拿着一份可能过期的列表继续用
+                _dirty = true;
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 只算真正在通车的接口。下面每条都是实测过的排除理由：
+    /// · Loopback：本地代理流量所在，算进来会让差额把回环重复计一遍；
+    /// · Down：断开的接口计数是历史值或 0，与「现在」无关；
+    /// · Tunnel：VPN 隧道，其流量同时也在物理网卡上计一次，会翻倍；
+    /// · 虚拟交换机/桥接网卡（Hyper-V vEthernet、WSL、VMware、VirtualBox、Docker、
+    ///   Npcap Loopback）会把物理网卡的同一份字节再计一遍，抬高「系统/未归因」。
+    ///   见 IsVirtualBridge 的取舍说明。
+    /// 状态是挑选那一刻的：接口之后断开，它的计数停止增长、增量为 0，不影响合计；
+    /// 断开与重连本身会触发 NetworkChange，下一帧重新挑。
+    /// </summary>
+    private static bool IsCounted(NetworkInterface ni) =>
+        ni.NetworkInterfaceType != NetworkInterfaceType.Loopback
+        && ni.OperationalStatus == OperationalStatus.Up
+        && ni.NetworkInterfaceType != NetworkInterfaceType.Tunnel
+        && !IsVirtualBridge(ni);
+
+    private static Sample Sum(NetworkInterface[] selected, int generation)
+    {
+        long received = 0;
+        long sent = 0;
+        foreach (var ni in selected)
+        {
+            IPInterfaceStatistics stats;
+            try
+            {
+                // 用 GetIPStatistics 而不是 GetIPv4Statistics：后者只计 IPv4，而 ETW 归因
+                // 侧同时统计 IPv4/IPv6（见 EtwSnapshotSource 的 V6 事件）。两者口径不一致时，
+                // IPv6 为主的环境里「接口增量 − 进程合计」会经常算成负数而被钳到 0，
+                // 该显示的系统/未归因流量显示不出来。GetIPStatistics 合计两族，与 ETW 对齐。
+                stats = ni.GetIPStatistics();
+            }
+            catch
+            {
+                // 单个接口取统计失败（驱动不支持、刚好被拔掉）不影响其余接口。
+                continue;
             }
 
-            return new Sample(received, sent);
+            // BytesReceived/Sent 的 CLR 类型是 Int64，4 GB 不会回绕。
+            // 即便如此，调用方仍必须用「增量」而不是绝对值：绝对值只反映
+            // 「这块网卡自开机以来收了多少」，与「本秒的流量」无关。
+            received += stats.BytesReceived;
+            sent += stats.BytesSent;
         }
-        catch
-        {
-            return null;
-        }
+        return new Sample(received, sent, generation);
     }
 
     /// <summary>

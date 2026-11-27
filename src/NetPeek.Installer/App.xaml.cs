@@ -24,7 +24,7 @@ public partial class App : Application
         bool silent = Has(args, "--silent") || Has(args, "/S");
         bool preview = Has(args, "--preview");
 
-        // --shot-all：离屏渲染三页直接落 PNG（不出窗口、零打扰），UI 验收专用。
+        // --shot-all：离屏渲染各页直接落 PNG（不出窗口、零打扰），UI 验收专用。
         if (Has(args, "--shot-all"))
         {
             ShotAll();
@@ -132,7 +132,7 @@ public partial class App : Application
     private static bool Has(string[] args, string value) =>
         args.Any(a => string.Equals(a, value, StringComparison.OrdinalIgnoreCase));
 
-    /// 离屏渲染三页（欢迎/进度/完成）到 PNG。窗口开在屏幕外 (-4000,-4000)、
+    /// 离屏渲染四个画面（欢迎/进度/失败/完成）到 PNG。窗口开在屏幕外 (-4000,-4000)、
     /// 不激活、不进任务栏 —— 走真实布局管线（纯离屏 Measure/Arrange 渲染出来
     /// 是空白），用户侧完全无感。沙箱里的确定性 UI 验收通道。
     private static void ShotAll()
@@ -157,6 +157,10 @@ public partial class App : Application
         win.UpdateLayout();
         FlushRender();
         Shot(win, Path.Combine(dir, "shot_progress.png"));
+        win.EnterFailShot();
+        win.UpdateLayout();
+        FlushRender();
+        Shot(win, Path.Combine(dir, "shot_fail.png"));
         win.EnterDoneShot();
         win.UpdateLayout();
         FlushRender();

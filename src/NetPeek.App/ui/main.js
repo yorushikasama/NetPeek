@@ -1448,8 +1448,10 @@ async function bindWindowFrame() {
 
   $('winMin').addEventListener('click', () => win.minimize());
   $('winMax').addEventListener('click', () => win.toggleMaximize());
-  // 关闭是隐藏到托盘，不退进程：采集要继续，托盘菜单才是退出口
-  $('winClose').addEventListener('click', () => win.hide());
+  // 关闭是隐藏到托盘，不退进程：采集要继续，托盘菜单才是退出口。
+  // 走 close() 而不是 hide()：Rust 侧 CloseRequested 拦下来隐藏，并广播 win-visibility、
+  // 挂起 WebView（lib.rs notify_visibility）。直接 hide() 绕过了这两件事。
+  $('winClose').addEventListener('click', () => win.close());
 
   for (const edge of document.querySelectorAll('.resize-edge')) {
     edge.addEventListener('mousedown', (e) => {

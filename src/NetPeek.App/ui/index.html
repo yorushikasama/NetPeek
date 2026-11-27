@@ -445,12 +445,13 @@
           </div>
         </div>
 
-        <!-- 皮肤 = 整套 token 的预设包。背景图那一大套（选图、显示方式、四根滑杆、
-             取色、AI）拆到下面的「背景」分区：它们全都以「跟随背景图」皮肤为前提，
-             和这里的「选一套配色」不是同一件事，挤在一屏时也是全设置屏唯一装不下的一屏。 -->
+        <!-- 皮肤 = 整套 token 的预设包。壁纸与呈现方式（选图、显示方式、四根滑杆、
+             取色、AI）在下面的「背景」分区：那是「给它什么图」的问题，这里只管
+             「配色跟谁走」——选壁纸即自动切到跟随皮肤，不需要先来这里点卡片。
+             两个分区拆开是因为挤在一屏时是全设置屏唯一装不下的一屏。 -->
         <div class="sgroup" data-sec="appearance" hidden>
           <h4>皮肤</h4>
-          <p>整套视觉 token 的预设包，结构与布局不变。选「跟随背景图」可从图片提取主色。</p>
+          <p>整套视觉 token 的预设包，结构与布局不变。壁纸在「背景」分区选择，设置后配色自动跟随。</p>
           <div class="skin-cards" id="skinCards">
             <button type="button" class="skin-card" data-skin="plain">
               <span class="pv pv-plain" aria-hidden="true"></span>
@@ -466,7 +467,7 @@
             </button>
             <button type="button" class="skin-card" data-skin="image">
               <span class="pv pv-image" aria-hidden="true"></span>
-              <b>跟随背景图</b><small>由图片取色生成</small>
+              <b>跟随背景图</b><small id="imageSkinCardHint">由图片取色生成</small>
             </button>
           </div>
 
@@ -527,18 +528,17 @@
           </div>
         </div>
 
-        <!-- 背景：整块以「跟随背景图」皮肤为前提。它原来是外观屏里的第三层嵌套，
-             而外观是全设置屏唯一在 940×620（窗口下限）装不下的一屏 —— 拆出来之后
-             两屏都只剩一层结构，且都在最小窗口里放得下。
-             #imageSkinBlock 的 hidden 由 theme-ui.renderSkinCards 按皮肤切，
-             这里不需要额外的 JS：皮肤不是「跟随背景图」时，末尾那条说明由
-             CSS 的 [hidden] ~ 兄弟选择器接管（styles.css .bg-needs-skin）。 -->
+        <!-- 背景：壁纸是这里的主入口，不需要先去皮肤分区启用什么。选壁纸（文件或
+             内置）即自动切到「跟随背景图」皮肤并取色；调参块（显示方式 / 滑杆 /
+             取色 / AI）按「是否已设壁纸」显隐，由 theme-ui.renderSkinCards 同步。
+             它原来是外观屏里的第三层嵌套，而外观是全设置屏唯一在 940×620
+             （窗口下限）装不下的一屏 —— 拆出来之后两屏都只剩一层结构。 -->
         <div class="sgroup" data-sec="background" hidden>
           <h4>背景</h4>
-          <p>壁纸与它的呈现方式。仅「跟随背景图」皮肤使用这里的设置。</p>
-          <div class="image-skin-block" id="imageSkinBlock" hidden>
+          <p>壁纸与它的呈现方式。选择壁纸后配色自动跟随，无需先切换皮肤。</p>
+          <div class="image-skin-block" id="imageSkinBlock">
             <div class="srow">
-              <div class="t"><b>背景图</b><small>铺在窗口底层，面板在其上叠加</small></div>
+              <div class="t"><b>背景图</b><small>铺在窗口底层，面板在其上叠加；配色由壁纸自动生成</small></div>
               <div class="srow-actions">
                 <div class="bg-thumb" id="bgThumb" hidden></div>
                 <button type="button" class="btn" id="bgPick">选择图片…</button>
@@ -546,11 +546,15 @@
               </div>
               <input type="file" id="bgFile" accept="image/*" hidden />
             </div>
-            <div class="note truncate" id="bgStatus">未设置背景（使用面板底色）</div>
+            <div class="note truncate" id="bgStatus">未设置壁纸。选择后配色自动跟随。</div>
 
             <!-- 内置壁纸：三张图一直在 ui/wallpapers/ 里，但没有任何入口，
                  于是「跟随背景图」这个皮肤开箱是空的、必须用户自己去找图。 -->
             <div class="wall-grid" id="wallGrid"></div>
+
+            <!-- 调参块：已设壁纸才出现（不管当前皮肤是啥 —— 壁纸配置跨皮肤保留，
+                 这里配置的是「跟随背景图」皮肤，切走再切回都在）。 -->
+            <div id="bgTuneBlock" hidden>
 
             <!-- 显示方式：置底 = 壁纸垫底、面板悬浮（原方式）；
                  贴膜 = 壁纸按窗口坐标对齐,每块面板表面"剪"下落在自己身上的那块图,
@@ -632,26 +636,44 @@
             <!-- AI 取色：跟随背景图皮肤的高级选项 -->
             <div class="ai-fields" id="aiSection">
               <h5>AI 取色（高级）</h5>
-              <p class="note">将背景缩略图交由多模态模型生成整套配色；失败时回退本地取色。</p>
-              <label class="field">接口地址<input type="text" id="aiEndpoint" placeholder="https://api.openai.com/v1" /></label>
-              <label class="field">API Key<input type="password" id="aiApiKey" placeholder="sk-…" autocomplete="off" /></label>
+              <p class="note">将背景缩略图交由多模态模型生成整套配色；失败时回退本地取色。需选择支持图片输入的模型。</p>
+              <!-- 供应商与协议分开选（cc-switch 的 apiFormat 同款）：预设只是把协议和地址填好，
+                   之后两样都能改；同一家常同时开放多种协议的端点 -->
+              <label class="field">供应商<select id="aiPreset" data-menu></select></label>
+              <label class="field">协议<select id="aiProtocol" data-menu></select></label>
+              <label class="field" id="aiAuthRow" hidden>鉴权头<select id="aiAuthHeader" data-menu>
+                <option value="auto">自动</option>
+                <option value="x_api_key">x-api-key</option>
+                <option value="bearer">Authorization: Bearer</option>
+              </select></label>
+              <label class="field">接口地址<input type="text" id="aiEndpoint" spellcheck="false" /></label>
+              <label class="check">
+                <input type="checkbox" id="aiFullUrl" />
+                <span>完整 URL：按原样请求，不自动补全路径</span>
+              </label>
+              <!-- 实际会请求的地址：拼接规则对用户透明，填错一段路径时一眼能看出来 -->
+              <div class="note num truncate" id="aiUrlPreview"></div>
+              <label class="field">API Key<input type="password" id="aiApiKey" autocomplete="off" spellcheck="false" /></label>
               <!-- 明示而不是默默存：这个 key 会随 theme-config.json 明文落盘，
                    用户有权在填写前知道它存在哪、何时离开本机。 -->
-              <div class="note">API Key 以明文保存于本机配置文件（theme-config.json），不随皮肤导出；仅在执行「生成并应用」时随缩略图发送至上述接口地址。</div>
-              <label class="field">模型<input type="text" id="aiModel" placeholder="gpt-4o-mini" /></label>
+              <div class="note">API Key 以明文保存于本机配置文件（theme-config.json），不随皮肤导出；仅在测试连接、获取模型列表与生成时发送至上述接口地址。</div>
+              <div class="field has-action">
+                <label for="aiModel">模型</label>
+                <input type="text" id="aiModel" spellcheck="false" />
+                <button type="button" class="btn ghost" id="aiFetchModels">获取列表</button>
+              </div>
+              <div class="ai-models" id="aiModelList" hidden></div>
               <label class="check">
                 <input type="checkbox" id="aiConsent" />
                 <span>已了解：背景缩略图将上传至上述服务用于生成配色</span>
               </label>
-              <button type="button" class="btn is-primary" id="aiGenerate" disabled>生成并应用</button>
+              <div class="ai-actions">
+                <button type="button" class="btn" id="aiTest">测试连接</button>
+                <button type="button" class="btn is-primary" id="aiGenerate" disabled>生成并应用</button>
+              </div>
               <div class="note" id="aiStatus"></div>
             </div>
-          </div>
-          <!-- 皮肤不是「跟随背景图」时上面整块是 hidden 的，这一屏会变成一个只有
-               标题的空屏。这条说明兜住那个状态并给出去处；显隐全靠上面那块的
-               [hidden] ~ 兄弟选择器，不需要 JS（见 styles.css .bg-needs-skin）。 -->
-          <div class="note bg-needs-skin">
-            背景图仅在「跟随背景图」皮肤下生效。在「皮肤」分区选中该皮肤后，此处将显示壁纸、显示方式与取色选项。
+            </div><!-- /bgTuneBlock -->
           </div>
         </div>
 

@@ -574,17 +574,22 @@ for (const vp of VIEWPORTS) {
         await page.waitForTimeout(500);
         await shoot(page, path.join(outDir, `${vp.tag}-settings-${sec}.png`));
       }
-      // 皮肤卡在「皮肤」分区，而它专属的那一大块（壁纸 / 显示方式 / 四根滑杆 /
-      // 取色）拆到了「背景」分区 —— 选中皮肤之后要换一屏才拍得到那块。
+      // 背景分区是主入口（2026-11-14 交互反转）：壁纸块常显；无壁纸时点「跟随
+      // 背景图」卡不再选出一套空配色，而是直接跳到背景分区。预览按新流程走：
+      // 点卡（验跳转）→ 选内置壁纸（皮肤自动切跟随、调参块就地出现）→ 各拍一张。
       await page.click('.snav button[data-sec="appearance"]');
-      await page.click('.skin-card[data-skin="image"]');
+      await page.waitForTimeout(300);
+      await shoot(page, path.join(outDir, `${vp.tag}-settings-appearance-empty.png`));
+      await page.click('.skin-card[data-skin="image"]'); // 无壁纸 → 自动跳到背景分区
       await page.waitForTimeout(600);
-      await shoot(page, path.join(outDir, `${vp.tag}-settings-appearance-image.png`));
-      await page.click('.snav button[data-sec="background"]');
-      await page.waitForTimeout(500);
+      await shoot(page, path.join(outDir, `${vp.tag}-settings-background-jump.png`));
+      await page.click('.wall-card'); // 选内置壁纸 → 皮肤自动跟随，调参块就地出现
+      await page.waitForTimeout(1000);
       await shoot(page, path.join(outDir, `${vp.tag}-settings-background-image.png`));
       await page.click('.snav button[data-sec="appearance"]');
-      await page.click('.skin-card[data-skin="plain"]');
+      await page.waitForTimeout(500);
+      await shoot(page, path.join(outDir, `${vp.tag}-settings-appearance-image.png`));
+      await page.click('.skin-card[data-skin="plain"]'); // 恢复；壁纸配置保留、不铺图
       await page.waitForTimeout(400);
     } else {
       await shoot(page, path.join(outDir, `${vp.tag}-${screen}.png`));

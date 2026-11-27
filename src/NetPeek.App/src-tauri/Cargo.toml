@@ -26,11 +26,20 @@ base64 = "0.22"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 maxminddb = "0.24"
+# AI 取色的 HTTP 出口（见 ai.rs）。tauri 本身就依赖 reqwest 0.13，这里只是把它拉进
+# 直接依赖并换掉默认 TLS：默认 rustls 走 aws-lc-rs，Windows 上要 cmake + NASM 才能编；
+# native-tls 在 Windows 就是系统 SChannel，零额外工具链、证书走系统信任库（企业 MITM
+# 根证书也认）。system-proxy 读 Windows 的 Internet 代理设置——国内用户连 OpenAI /
+# Gemini 基本都靠本机代理，webview 的 fetch 原本就认它，换到后端不能把它丢了。
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "charset"] }
 
 # 托盘原生菜单的深浅：Windows 只给了 uxtheme 的按序号导出这一条路，而取序号导出
 # 必须 unsafe。本 crate 写着 unsafe_code = "forbid"，所以那几行关在同仓库的
 # 零依赖小 crate 里（见 §37 与 uxtheme-shim/src/lib.rs 的文件头）。
 netpeek-uxtheme = { path = "uxtheme-shim" }
+# 窗口藏到托盘时挂起 WebView2（tauri 的 hide 只藏 HWND，不动控制器）。同一个 unsafe 隔离理由，
+# 见 webview2-shim/src/lib.rs 文件头。
+netpeek-webview2 = { path = "webview2-shim" }
 
 # 发布档瘦身（Tauri 官方推荐组合）：二进制更小、启动内存略降。
 # 与 Sniffnet 的差异：它用 opt-level=3 求吞吐；NetPeek 的 Rust 侧只做帧转发与查询，

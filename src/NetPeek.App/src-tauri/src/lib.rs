@@ -2,6 +2,7 @@
 // - 后台线程接入命名管道客户端，把采集服务推来的 TrafficSnapshot 经 Tauri event 转发给前端。
 // - 系统托盘：左键唤出主窗，右键菜单含「打开主界面 / 退出」；关闭主窗时隐藏到托盘常驻。
 
+mod ai;
 mod geo;
 mod history;
 mod mini;
@@ -27,12 +28,80 @@ const TRAY_ID: &str = "netpeek-tray";
 /// 不能只依赖 document.hidden：WebView2 在宿主窗口隐藏时是否触发 visibilitychange
 /// 取决于运行时行为，押注它会漏掉「隐藏到托盘停止重绘」这条硬性验收项（§4.1/§11）。
 /// 所有 show/hide 路径都显式调用这里，前端以该事件为准确信号。
+///
+/// 同时把 WebView2 切到对应的前后台态（见 [`set_webview_active`]）。
 pub(crate) fn notify_visibility(app: &tauri::AppHandle, label: &str, visible: bool) {
+    set_webview_active(app, label, visible);
     let _ = app.emit(
         "win-visibility",
         serde_json::json!({ "label": label, "visible": visible }),
     );
 }
+
+/// 各窗口 WebView 当前被切到的前后台态。`None` = 还没被任何路径切过（启动时的初值，
+/// 那时 WebView2 自己的 `IsVisible` 是 true）。
+static WEBVIEW_ACTIVE: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+fn webview_active(label: &str) -> Option<bool> {
+    WEBVIEW_ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(l, _)| l == label)
+        .map(|&(_, a)| a)
+}
+
+/// 隐藏或最小化时挂起 WebView2、降内存目标，显示时恢复。
+///
+/// tauri 的 `hide()` / `minimize()` 只动外层 HWND，WebView2 控制器的 `IsVisible` 不变，
+/// Chromium 照旧按前台页留着合成层（实测主窗藏到托盘、迷你窗未打开时整棵进程树
+/// 私有工作集 343 MB，切后台后 37 MB，大头是 GPU 进程 202 → 1.5 MB）。COM 调用在
+/// webview2-shim 里（本 crate 禁 unsafe）。`with_webview` 在主线程上同步执行、
+/// 在别的线程上投递到主线程，两种调用方都不会阻塞。
+fn set_webview_active(app: &tauri::AppHandle, label: &str, active: bool) {
+    {
+        let mut map = WEBVIEW_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        match map.iter_mut().find(|(l, _)| l == label) {
+            Some((_, a)) if *a == active => return,
+            Some((_, a)) => *a = active,
+            None => map.push((label.to_string(), active)),
+        }
+    }
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = w.with_webview(move |wv| {
+            let _ = netpeek_webview2::set_active(&wv.controller(), active);
+        });
+    }
+}
+
+/// 兜底：按窗口的真实可见性（隐藏、最小化都算看不见）校正 WebView 前后台态，漏掉的
+/// 显隐路径（前端直接调 `win.show()` / `win.hide()`）在这里补上广播与切换。
+/// 由托盘同步线程每 300ms 调一次。最小化/还原的即时切换在 `on_window_event` 的
+/// `Resized` 分支，这里只是兜底。
+///
+/// 还没被切过的窗口：看得见就记一笔；看不见则要等过了 [`STARTUP_GRACE`] 才切后台。
+/// 启动时两个窗口都是隐藏的（主窗等 boot.js 首绘后才 `show()`），那时挂起会把
+/// 首屏脚本冻住，主窗要等到 8 秒兜底才出来。迷你窗默认不显示、用户可能整个会话都
+/// 不打开它，过了宽限期就不该再让它的渲染进程按前台页空转。
+fn reconcile_webviews(app: &tauri::AppHandle, since_start: std::time::Duration) {
+    for label in ["main", "mini"] {
+        let visible = window_shown(app, label);
+        match webview_active(label) {
+            Some(active) if active != visible => notify_visibility(app, label, visible),
+            None if visible => set_webview_active(app, label, true),
+            None if since_start >= STARTUP_GRACE => set_webview_active(app, label, false),
+            _ => {}
+        }
+    }
+}
+
+/// 启动后多久才允许把「从没显示过」的窗口切后台。要盖过主窗的 8 秒兜底显示。
+const STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// 主窗上一次 `Resized` 是否是最小化（Windows 最小化时 `WM_SIZE` 报 0×0）。
+/// 只认「最小化 ⇄ 非最小化」的翻转：隐藏中的窗口也会收到 `WM_SIZE`（改尺寸、换 DPI），
+/// 拿任意非零尺寸当「还原」会把藏在托盘里的 WebView 拉回前台。
+static MAIN_MINIMIZED: AtomicBool = AtomicBool::new(false);
 
 /// 原子落盘：先写到同目录下的临时文件（名字带进程号，避免并发写互相覆盖），flush + sync
 /// 后再 rename 覆盖目标。rename 在同一卷上是原子替换（Windows 的 MoveFileEx 带
@@ -140,9 +209,11 @@ pub fn set_collector_online(app: &tauri::AppHandle, online: bool) {
 /// 轮询把「漏路径」这件事从设计上消掉，代价是每 300ms 两次 `is_visible()`
 /// 查询（跨线程消息，微秒级），以及一个整型的比较。
 fn spawn_tray_sync(app: tauri::AppHandle) {
+    let started = std::time::Instant::now();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(300));
         sync_tray(&app);
+        reconcile_webviews(&app, started.elapsed());
     });
 }
 
@@ -243,7 +314,11 @@ fn window_visible(app: &tauri::AppHandle, label: &str) -> bool {
 /// 而不是把任务栏上那个图标也一起抹掉。判定和 [`toggle_main`] 必须同源，
 /// 否则会出现「文案说隐藏、点下去却在显示」。
 fn main_shown(app: &tauri::AppHandle) -> bool {
-    app.get_webview_window("main")
+    window_shown(app, "main")
+}
+
+fn window_shown(app: &tauri::AppHandle, label: &str) -> bool {
+    app.get_webview_window(label)
         .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
         .unwrap_or(false)
 }
@@ -286,6 +361,10 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            ai::ai_complete,
+            ai::ai_test,
+            ai::ai_models,
+            ai::ai_resolve_url,
             theme::load_theme_config,
             theme::save_theme_config,
             theme::save_background_image,
@@ -365,6 +444,7 @@ pub fn run() {
                         // 那一刻不显示；取反成 false（出错即视为不可见）才是安全网的语义。
                         if !w.is_visible().unwrap_or(false) {
                             let _ = w.show();
+                            notify_visibility(&app_handle, "main", true);
                         }
                     }
                 });
@@ -489,8 +569,8 @@ pub fn run() {
             eprintln!("[netpeek] setup {}ms", setup_start.elapsed().as_millis());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 // 关闭主窗改为隐藏到托盘，程序继续运行。
                 // 这里在事件循环线程上，hide() 出错时不能 unwrap —— 那会 panic 掉整个
                 // 事件循环使 UI 进程崩溃。忽略错误、继续走隐藏语义即可（与本文件其余窗口操作一致）。
@@ -498,6 +578,16 @@ pub fn run() {
                 notify_visibility(window.app_handle(), window.label(), false);
                 api.prevent_close();
             }
+            // 最小化 / 还原：和藏到托盘一样切 WebView 前后台。不在这里调 is_minimized()
+            // 之类的 getter（主线程上走 run_on_main_thread 的风险见 sync_tray），
+            // 直接看 WM_SIZE 带来的尺寸。还原时要立刻切回前台，等 300ms 兜底会先露一帧旧画面。
+            WindowEvent::Resized(size) if window.label() == "main" => {
+                let minimized = size.width == 0 && size.height == 0;
+                if MAIN_MINIMIZED.swap(minimized, Ordering::SeqCst) != minimized {
+                    notify_visibility(window.app_handle(), "main", !minimized);
+                }
+            }
+            _ => {}
         })
         // 用 build + run 而不是直接 run(context)：退出前要做一次历史收尾落库，
         // 而那个时机只有 RunEvent::Exit 给得到。

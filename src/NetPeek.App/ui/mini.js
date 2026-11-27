@@ -171,6 +171,16 @@
   function setLevel(ratio) {
     const pct = Math.round(Math.max(0, Math.min(1, ratio)) * 100);
     els.orb.style.setProperty('--level', `${pct}%`);
+    syncWave(pct);
+  }
+
+  /// 液面什么时候不动：球空（没有流量 / 断线）、暂停。波浪是常驻动画，
+  /// 实测每秒约 14 ms 主线程 + 50 次重排，WebView2 透明窗还要每帧合成一次 ——
+  /// 小窗挂在桌面上一整天，绝大多数时间是空闲的，那些帧画的是一条沉在球底、
+  /// 被裁得几乎看不见的波。停用 animation-play-state 而不是摘掉动画：
+  /// 恢复时从停下的相位接着走，水面不会跳回起点。
+  function syncWave(pct) {
+    els.orb.classList.toggle('is-still', pct === 0 || els.orb.classList.contains('is-paused'));
   }
 
   // ---------- 形态切换 ----------
@@ -600,6 +610,9 @@
   listen('win-visibility', (e) => {
     if (e.payload.label !== 'mini') return;
     winHidden = !e.payload.visible;
+    // 收进托盘时液面也停：隐藏宿主窗口的 WebView2 不保证暂停 CSS 动画（同 document.hidden
+    // 不可靠的原因）。重新显示时 repaintMini → render → setLevel 按当前水位决定要不要再动
+    if (winHidden) els.orb.classList.add('is-still');
     repaintMini();
   });
   // 主界面换主题时广播过来，小窗跟着改（§2.9「小窗跟随主题令牌」）

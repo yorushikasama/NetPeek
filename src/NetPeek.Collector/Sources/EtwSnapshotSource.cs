@@ -974,7 +974,9 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
 
         // 接口重连/计数器回绕会让 now < prev。此时的差值是垃圾数，这一帧直接不给读数
         //（UnattributedKnown=false，UI 显示破折号），下一帧以新基准重新计算。
-        if (now.Received < prev.Received || now.Sent < prev.Sent)
+        // 接口集合换过一遍（Generation 变了）同理：新进来的网卡带着开机以来的全部累计量，
+        // 不拦的话会算出一个几 GB 的假「未归因」尖峰。
+        if (now.Generation != prev.Generation || now.Received < prev.Received || now.Sent < prev.Sent)
         {
             snapshot.UnattributedKnown = false;
             return;

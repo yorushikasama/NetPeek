@@ -1,0 +1,17 @@
+# 窗口藏到托盘时让 WebView2 真正进入后台态的专用 shim。
+#
+# 单独成 crate 的理由与 uxtheme-shim 相同：WebView2 的 COM 方法在 webview2-com
+# 里全是 `unsafe fn`，而 `netpeek-app` 的 `[lints.rust]` 写着 `unsafe_code = "forbid"`。
+# 把这几次 COM 调用关在这里，主 crate 一个 `unsafe` 都不出现。见 src/lib.rs 文件头。
+[package]
+name = "netpeek-webview2"
+version = "0.1.0"
+description = "隐藏窗口时挂起 WebView2、降内存目标；显示时恢复"
+edition = "2021"
+
+# 版本必须与 tauri-runtime-wry 用的那一份对齐（Cargo.lock 里同一条），
+# 否则 `PlatformWebview::controller()` 返回的 ICoreWebView2Controller 是另一个 crate
+# 实例的类型，传不进来。两者都已在锁文件里，不引入新的下载。
+[dependencies]
+webview2-com = "0.38"
+windows-core = "0.61"

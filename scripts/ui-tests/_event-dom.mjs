@@ -144,6 +144,10 @@ class Element extends EventTarget {
   getBoundingClientRect() { return { x: 0, y: 0, width: 0, height: 0, top: 0, bottom: 0, left: 0, right: 0 }; }
 }
 
+class SelectElement extends Element {
+  add(option) { this.appendChild(option); }
+}
+
 for (const property of ['id', 'title', 'src', 'min', 'max', 'className']) {
   const attr = property === 'className' ? 'class' : property;
   Object.defineProperty(Element.prototype, property, {
@@ -210,7 +214,8 @@ export function makeEventDocument(html) {
   document.nodeType = 9;
   document.ownerDocument = document;
   document.errors = [];
-  document.createElement = (tag) => new Element(tag, document);
+  document.createElement = (tag) => String(tag).toLowerCase() === 'select'
+    ? new SelectElement(tag, document) : new Element(tag, document);
   document.createTextNode = (text) => new TextNode(text);
   document.createDocumentFragment = () => Object.assign(new Element('#fragment', document), { nodeType: 11 });
   document.getElementById = (id) => document.querySelector('#' + id);

@@ -113,7 +113,17 @@ internal sealed class InstallFlow
         // 落在非管理员可写的位置（ProgramData / Public 等），标准用户就能覆盖 collector EXE
         // 或在旁边放劫持 DLL，从而提权到 SYSTEM。这里断掉继承、显式收权（SYSTEM/管理员完全控制，
         // Users 只读+执行），使 EXE 即便装在宽松父目录下也不可被普通用户写入。
-        HardenDirAcl(InstallDir);
+        try
+        {
+            HardenDirAcl(InstallDir);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException
+                                       or IOException or PrivilegeNotHeldException)
+        {
+            // 系统原文是英文的 Win32 文案，单独看不出是哪一步；包一层上下文，原文留在 InnerException 进日志
+            throw new InvalidOperationException(
+                "无法设置安装目录的访问权限（" + InstallDir + "）。请换一个本机 NTFS 磁盘上的目录后重试。", ex);
+        }
         // 采集器 EXE 以 LocalSystem 运行，其所在目录里任何残留 DLL 都可能被旁路加载提权。
         // HardenDirAcl 只收紧权限、不会移除已存在的文件，所以这里把采集器子目录清空重建，
         // 杜绝「安装前预植入恶意 DLL、加固后反被锁在原地一起放行给 SYSTEM 加载」。
@@ -128,6 +138,8 @@ internal sealed class InstallFlow
         // 安装目录里的这份。NSIS/Inno 都会把卸载器装进 $INSTDIR——漏了这步，
         // 控制面板点卸载就是对一个不存在的文件报错（对照业界标准查出的缺口）。
         // 正在运行的 exe 可读共享，Copy 源自 Downloads 也没问题。
+        // 前置条件：运行的必须是单文件 bundle（Preflight 已挡构建树产物）——
+        // 这里只拷 exe，托管体留在旁边 dll 里的产物拷出去就是个空壳。
         var self = Environment.ProcessPath;
         if (self is not null && !string.Equals(
                 Path.GetFullPath(self), Path.Combine(InstallDir, Defs.SetupExeName),
@@ -224,6 +236,82 @@ internal sealed class InstallFlow
         key.SetValue("EstimatedSize", (int)Math.Min(sizeKb, int.MaxValue), RegistryValueKind.DWord); // 控制面板按 KB 计
         return "HKLM\\" + Defs.UninstallKeyPath;
     }
+
+    // ---------- 安装前检查 ----------
+
+    /// 已安装的 NetPeek（按卸载键）。欢迎页据此把目录预填成原位置、文案切成「更新」——
+    /// 不预填的话用户照着默认目录点下去，旧目录里的主程序就成了没人管的孤儿。
+    public static (string Dir, string Version)? FindExisting()
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(Defs.UninstallKeyPath);
+            if (key?.GetValue("InstallLocation") as string is not { Length: > 0 } loc) return null;
+            var dir = ValidateDir(loc);
+            if (!File.Exists(Path.Combine(dir, Defs.AppExeName))) return null;
+            return (dir, key.GetValue("DisplayVersion") as string ?? "");
+        }
+        catch
+        {
+            return null; // 键被改坏/目录不合法：当作全新安装
+        }
+    }
+
+    /// 本次安装要占的磁盘空间：两个 payload + 安装器自复制。缺 payload（开发构建）时按 0 算。
+    public static long RequiredBytes()
+    {
+        long total = 0;
+        if (Payload.HasAll())
+            total += Payload.SizeOf(Payload.AppResource) + Payload.SizeOf(Payload.CollectorResource);
+        if (Environment.ProcessPath is { } self && File.Exists(self))
+            total += new FileInfo(self).Length;
+        return total;
+    }
+
+    /// 每次开始安装或重试前的生产检查，失败抛带中文原因的异常（UI 原地显示）。
+    /// 放在步骤之外：这些条件不满足时一步都不该开始，免得走到第二步才翻车再回滚。
+    public static void Preflight(string dir)
+    {
+        if (!Payload.HasAll())
+            throw new InvalidOperationException("安装包不完整（内嵌产物缺失），请用 scripts/build-installer.ps1 重新构建。");
+
+        // 安装器必须是发布形态的单文件 bundle。从构建树（bin\...\win-x64）直接跑也能
+        // 启动——托管体在旁边的 NetPeek.Setup.dll 里——但 WriteFiles 的自复制只拷 exe，
+        // 装出去的卸载器在安装目录找不到任何依赖，hostfxr 启动即死（事件日志 .NET
+        // Runtime 1023，无 UAC 无弹窗，「卸载」点了毫无反应，2026-11-14 实证）。
+        // 发布产物把依赖全打进 exe，拷单文件才成立；旁边有同名校 dll 即判定为构建树产物。
+        var self = Environment.ProcessPath;
+        if (self is not null && File.Exists(Path.ChangeExtension(self, ".dll")))
+            throw new InvalidOperationException(
+                "当前安装器是未打包的构建产物，装出去的卸载器将无法运行。请改用 scripts/build-installer.ps1 产出的 dist\\NetPeek.Setup.exe 运行安装。");
+
+        if (dir.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new InvalidOperationException("不能安装到网络位置，请选择本机磁盘上的目录。");
+
+        var drive = new DriveInfo(Path.GetPathRoot(dir)!);
+        if (!drive.IsReady)
+            throw new InvalidOperationException($"磁盘 {drive.Name} 当前不可用，请换一个目录。");
+        if (drive.DriveType is DriveType.Network or DriveType.CDRom)
+            throw new InvalidOperationException("不能安装到网络驱动器或光驱，请选择本机磁盘上的目录。");
+
+        // 采集服务以 SYSTEM 运行，安装目录必须能收紧 ACL；FAT32/exFAT 没有 ACL，
+        // 装上去等于任何用户都能替换 SYSTEM 要执行的 EXE。
+        if (!string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(drive.DriveFormat, "ReFS", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"磁盘 {drive.Name} 是 {drive.DriveFormat} 格式，不支持访问权限控制，采集服务不能装在这里。请选择 NTFS 磁盘上的目录。");
+
+        // 留 16MB 余量：WebView2 引导器（~2MB）也落在安装目录
+        var need = RequiredBytes() + 16L * 1024 * 1024;
+        if (drive.AvailableFreeSpace < need)
+            throw new InvalidOperationException(
+                $"磁盘 {drive.Name} 空间不足：需要约 {FormatSize(need)}，可用 {FormatSize(drive.AvailableFreeSpace)}。");
+    }
+
+    public static string FormatSize(long bytes) =>
+        bytes >= 1024L * 1024 * 1024
+            ? $"{bytes / (1024.0 * 1024 * 1024):0.0} GB"
+            : $"{bytes / (1024.0 * 1024):0.0} MB";
 
     // ---------- 公用小件 ----------
 
@@ -341,12 +429,19 @@ internal sealed class InstallFlow
             new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
             FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
 
-        // Owner 显式设成 SYSTEM：否则若目标目录是被普通用户预先创建/占有的（非默认安装位置），
+        // Owner 显式改掉：否则若目标目录是被普通用户预先创建/占有的（非默认安装位置），
         // 原所有者会保留隐式的 READ_CONTROL/WRITE_DAC，加固后仍能改回 DACL 给自己授写、
         // 替换以 SYSTEM 运行的 collector EXE —— 本地提权。只加 AccessRule 不设 Owner 堵不住这条路。
-        var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-        sec.SetOwner(system);
-        sec.SetGroup(system);
+        //
+        // 只能设成 Administrators，不能设 SYSTEM：内核只允许把 Owner 设成令牌里带
+        // SE_GROUP_OWNER 的 SID（本用户 / Administrators），设别的 SID 要启用 SeRestorePrivilege。
+        // UAC 提权令牌里这个特权默认是禁用的，设 SYSTEM 必报 ERROR_INVALID_OWNER（1307，
+        // 「The security identifier is not allowed to be the owner of this object」）——
+        // 开发机终端常带着已启用的特权，所以本地跑不出来、用户机器上装一次挂一次。
+        // Program Files 下的目录本来也是 Administrators 所有，普通用户同样拿不到 WRITE_DAC。
+        var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        sec.SetOwner(admins);
+        sec.SetGroup(admins);
         info.SetAccessControl(sec);
     }
 
