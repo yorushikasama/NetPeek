@@ -264,6 +264,28 @@ fn augment_countries(value: &mut serde_json::Value) {
     }
 }
 
+/// 旧帧或非法时长按原来的 1 秒口径读。用 JS 能无损表示的正整数范围校验。
+pub(crate) fn sample_duration_ms(value: &serde_json::Value) -> u64 {
+    value
+        .get("SampleDurationMs")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&ms| (1..=(1_u64 << 53) - 1).contains(&ms))
+        .unwrap_or(1_000)
+}
+
+fn frame_rates_mbs(value: &serde_json::Value) -> (f64, f64) {
+    let duration_secs = sample_duration_ms(value) as f64 / 1_000.0;
+    let rate = |field| {
+        value
+            .get(field)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as f64
+            / duration_secs
+            / 1e6
+    };
+    (rate("TotalDownloadBytes"), rate("TotalUploadBytes"))
+}
+
 /// 网速阈值提醒：设置里 downAlertMb / upAlertMb（MB/s，0 = 关闭）任一超限，
 /// 弹系统通知，同一方向 5 分钟冷却。只在采集状态 ok 时判断，暂停/异常不打扰。
 fn check_rate_alerts(app: &AppHandle, value: &serde_json::Value) {
@@ -278,16 +300,7 @@ fn check_rate_alerts(app: &AppHandle, value: &serde_json::Value) {
     if value.get("Status").and_then(|v| v.as_str()) != Some("ok") {
         return;
     }
-    let down_mbs = value
-        .get("TotalDownloadBytes")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as f64
-        / 1e6;
-    let up_mbs = value
-        .get("TotalUploadBytes")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as f64
-        / 1e6;
+    let (down_mbs, up_mbs) = frame_rates_mbs(value);
 
     let alerts = app.state::<AlertState>();
     let now = Instant::now();
@@ -322,4 +335,39 @@ fn notify(app: &AppHandle, body: &str) {
         .title("NetPeek 网速提醒")
         .body(body)
         .show();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn long_frame_alerts_use_normalized_rates_without_changing_totals() {
+        let snap = json!({
+            "SampleDurationMs": 2_500,
+            "TotalDownloadBytes": 2_500_000,
+            "TotalUploadBytes": 5_000_000,
+        });
+        let (down, up) = frame_rates_mbs(&snap);
+        assert!(down < 2.0);
+        assert_eq!((down, up), (1.0, 2.0));
+        assert_eq!(snap["TotalDownloadBytes"], 2_500_000);
+    }
+
+    #[test]
+    fn legacy_or_invalid_sample_duration_uses_one_second() {
+        let mut snap = json!({"TotalDownloadBytes": 2_000_000});
+        assert_eq!(frame_rates_mbs(&snap), (2.0, 0.0));
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("2500"),
+            json!(u64::MAX),
+        ] {
+            snap["SampleDurationMs"] = invalid;
+            assert_eq!(frame_rates_mbs(&snap), (2.0, 0.0));
+        }
+    }
 }

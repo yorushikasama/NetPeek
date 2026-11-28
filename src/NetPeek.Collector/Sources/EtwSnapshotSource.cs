@@ -25,8 +25,8 @@ namespace NetPeek.Collector.Sources;
 /// 4. 回环流量（127.0.0.0/8、::1）不计入按进程归因，与 InterfaceCounters 的
 ///    「非回环接口」口径对齐，见 <c>IsLoopback</c>。
 ///
-/// 进程身份键 = PID + 进程启动时间：PID 被复用时清零重计，避免历史流量算到新进程头上。
-/// 回调内只做累加；进程名/启动时间解析与字典清理都在快照线程完成。
+/// 进程身份键 = PID + 进程启动时间：每代独立计数，已退出的旧代只结算尚未发布的增量。
+/// 归代使用 ETW 事件时间；系统进程表和句柄查询不在网络事件热路径。
 /// </summary>
 public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
 {
@@ -58,6 +58,11 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     private readonly ProcessIconCache _icons;
     private readonly long _sessionStartedUnixMs;
     private readonly ConcurrentDictionary<uint, ProcessCounter> _counters = new();
+    // 生命周期切换、事件归代和同时取样必须一致。锁内不读取系统进程表或图标。
+    private readonly object _generationGate = new();
+    private readonly Dictionary<uint, List<ProcessCounter>> _retired = new();
+    private readonly Func<InterfaceCounters.Sample?> _readInterfaceSample;
+    private readonly Func<Dictionary<uint, (string Name, long StartTimeUtcFileTime)>> _readLiveProcesses;
 
     // 已随 IconUpdates 下发过图标的路径。图标按路径缓存后终生不变，一条路径只发一次；
     // UI 重连时 CollectorService 调 ResetIconStream 清空，下一帧重发全量。
@@ -94,7 +99,12 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     /// </summary>
     private volatile SessionState _state = SessionState.Starting;
 
-    private volatile bool _paused;
+    // 奇数为暂停；每次实际切换都递增，以同一次原子读取取得状态与区间版本。
+    private long _pauseVersion;
+    // 仅在 _pauseGate 内访问，单位与 _clock.GetTimestamp() 相同。
+    private long _pauseStarted;
+    private long _pausedTicks;
+    private readonly TimeProvider _clock;
     private volatile bool _disposed;
 
     /// <summary>
@@ -171,7 +181,7 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     private int _cachedEventsLost;
     private long _lastEventsLostReadMs;
 
-    public bool IsPaused => _paused;
+    public bool IsPaused => (Volatile.Read(ref _pauseVersion) & 1) != 0;
 
     public void Pause() => SetPaused(true);
 
@@ -181,7 +191,7 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     {
         lock (_pauseGate)
         {
-            return SetPausedLocked(!_paused);
+            return SetPausedLocked(!IsPaused);
         }
     }
 
@@ -196,22 +206,45 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     /// <summary>调用方需持有 <see cref="_pauseGate"/>。返回设置后的暂停状态。</summary>
     private bool SetPausedLocked(bool paused)
     {
-        if (_paused == paused)
+        if (IsPaused != paused)
         {
-            return _paused;
+            var now = _clock.GetTimestamp();
+            if (paused)
+            {
+                _pauseStarted = now;
+            }
+            else
+            {
+                _pausedTicks += now - _pauseStarted;
+            }
+            Interlocked.Increment(ref _pauseVersion);
+            _logger.LogInformation(paused ? "监控已暂停" : "监控已恢复");
         }
-
-        _paused = paused;
-        _logger.LogInformation(paused ? "监控已暂停" : "监控已恢复");
-        return _paused;
+        return paused;
     }
 
     public EtwSnapshotSource(ILogger<EtwSnapshotSource> logger, ProcessMetadataCache metadata, ProcessIconCache icons)
+        : this(logger, metadata, icons, InterfaceCounters.Read, SystemProcessSnapshot.Read, startSession: true)
+    {
+    }
+
+    internal EtwSnapshotSource(ILogger<EtwSnapshotSource> logger, ProcessMetadataCache metadata, ProcessIconCache icons,
+        Func<InterfaceCounters.Sample?> readInterfaceSample,
+        Func<Dictionary<uint, (string Name, long StartTimeUtcFileTime)>> readLiveProcesses, bool startSession = false,
+        TimeProvider? clock = null)
     {
         _logger = logger;
         _metadata = metadata;
         _icons = icons;
-        _sessionStartedUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        _readInterfaceSample = readInterfaceSample;
+        _readLiveProcesses = readLiveProcesses;
+        _clock = clock ?? TimeProvider.System;
+        _sessionStartedUnixMs = _clock.GetUtcNow().ToUnixTimeMilliseconds();
+        if (!startSession)
+        {
+            _state = SessionState.Running;
+            return;
+        }
 
         // 会话启动放后台线程：EnableKernelProvider 与残留会话清理都是同步内核调用，
         // 实测合计 0.3–2.4 s（清理残留那次最慢）。放在构造函数里就是把这段时间挂在
@@ -289,18 +322,43 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
 
         try
         {
-            foreach (var pid in _counters.Keys)
+            foreach (var entry in _counters)
             {
-                if (pid > 4 && !ProcessMetadataCache.IsProcessAlive(pid))
+                if (entry.Key > 4 && !ProcessMetadataCache.IsProcessAlive(entry.Key))
                 {
-                    _counters.TryRemove(pid, out _);
+                    // 句柄检查期间可能已有同 PID 的新 Start；只删除被检查的计数对象。
+                    lock (_generationGate)
+                    {
+                        _counters.TryRemove(entry);
+                    }
                 }
+            }
+            lock (_generationGate)
+            {
+                PruneRetired(discardPending: _rateBaselinePending || _sessionBaselinePending);
             }
         }
         catch (Exception ex)
         {
             // 维护是尽力而为，绝不能让定时器回调里的意外异常升级成进程级崩溃。
             _logger.LogWarning(ex, "计数字典维护剪枝异常");
+        }
+    }
+
+    private static bool HasPending(ProcessCounter counter) => counter.DownloadTotal != counter.LastDownloadTotal
+        || counter.UploadTotal != counter.LastUploadTotal || counter.RetransmitTotal != counter.LastRetransmitTotal;
+
+    // 已结算的旧代保留一个维护周期接收迟到事件；无客户端时也按期回收。
+    private void PruneRetired(bool discardPending = false)
+    {
+        var cutoff = Environment.TickCount64 - MaintenanceIntervalMs;
+        foreach (var (pid, retired) in _retired)
+        {
+            retired.RemoveAll(counter => counter.RetiredAtMs <= cutoff && (discardPending || !HasPending(counter)));
+            if (retired.Count == 0)
+            {
+                _retired.Remove(pid);
+            }
         }
     }
 
@@ -330,7 +388,7 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
             // 进程生命周期：ProcessStart 是新建、ProcessDCStart 是会话启动时对「已在跑的进程」
             // 做的一次性全量枚举（rundown）—— 两者都喂进身份表；ProcessStop 标记退出、进入宽限期。
             parser.ProcessStart += OnProcessStart;
-            parser.ProcessDCStart += OnProcessStart;
+            parser.ProcessDCStart += OnProcessRundown;
             parser.ProcessStop += OnProcessStop;
             parser.TcpIpSend += OnTcpSend;
             parser.TcpIpRecv += OnTcpRecv;
@@ -492,30 +550,30 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     private void OnTcpSend(TcpIpSendTraceData data)
     {
         var (local, lport, remote, rport) = TcpEndpoints(isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
-        AddTcp(data.ProcessID, data.size, isUpload: true, local, lport, remote, rport);
+        AddTcp(data.ProcessID, data.size, isUpload: true, local, lport, remote, rport, data.TimeStamp);
     }
 
     private void OnTcpRecv(TcpIpTraceData data)
     {
         var (local, lport, remote, rport) = TcpEndpoints(isUpload: false, data.saddr, data.sport, data.daddr, data.dport);
-        AddTcp(data.ProcessID, data.size, isUpload: false, local, lport, remote, rport);
+        AddTcp(data.ProcessID, data.size, isUpload: false, local, lport, remote, rport, data.TimeStamp);
     }
 
-    private void OnUdpSend(UdpIpTraceData data) => Add(data.ProcessID, data.size, isUpload: true, data.daddr, data.dport);
-    private void OnUdpRecv(UdpIpTraceData data) => Add(data.ProcessID, data.size, isUpload: false, data.saddr, data.sport);
+    private void OnUdpSend(UdpIpTraceData data) => Add(data.ProcessID, data.size, isUpload: true, data.daddr, data.dport, data.TimeStamp);
+    private void OnUdpRecv(UdpIpTraceData data) => Add(data.ProcessID, data.size, isUpload: false, data.saddr, data.sport, data.TimeStamp);
     // 注意：库把 IPv6 UDP 的类名拼成了 UpdIpV6TraceData（少了一个 d），这是 TraceEvent 3.2.6 的既有拼写。
-    private void OnUdpSendV6(UpdIpV6TraceData data) => Add(data.ProcessID, data.size, isUpload: true, data.daddr, data.dport);
-    private void OnUdpRecvV6(UpdIpV6TraceData data) => Add(data.ProcessID, data.size, isUpload: false, data.saddr, data.sport);
+    private void OnUdpSendV6(UpdIpV6TraceData data) => Add(data.ProcessID, data.size, isUpload: true, data.daddr, data.dport, data.TimeStamp);
+    private void OnUdpRecvV6(UpdIpV6TraceData data) => Add(data.ProcessID, data.size, isUpload: false, data.saddr, data.sport, data.TimeStamp);
     private void OnTcpSendV6(TcpIpV6SendTraceData data)
     {
         var (local, lport, remote, rport) = TcpEndpoints(isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
-        AddTcp(data.ProcessID, data.size, isUpload: true, local, lport, remote, rport);
+        AddTcp(data.ProcessID, data.size, isUpload: true, local, lport, remote, rport, data.TimeStamp);
     }
 
     private void OnTcpRecvV6(TcpIpV6TraceData data)
     {
         var (local, lport, remote, rport) = TcpEndpoints(isUpload: false, data.saddr, data.sport, data.daddr, data.dport);
-        AddTcp(data.ProcessID, data.size, isUpload: false, local, lport, remote, rport);
+        AddTcp(data.ProcessID, data.size, isUpload: false, local, lport, remote, rport, data.TimeStamp);
     }
 
     // 重传也是这条连接上的包，事件头 PID 与 Send 同样不可信；它带的正是完好的四元组，
@@ -524,13 +582,13 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     private void OnRetransmit(TcpIpTraceData data)
     {
         var (local, lport, remote, rport) = TcpEndpoints(isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
-        AddRetransmit(CorrectTcpPid(data.ProcessID, local, lport, remote, rport), data.size, remote);
+        AddRetransmit(CorrectTcpPid(data.ProcessID, local, lport, remote, rport), data.size, remote, data.TimeStamp);
     }
 
     private void OnRetransmitV6(TcpIpV6TraceData data)
     {
         var (local, lport, remote, rport) = TcpEndpoints(isUpload: true, data.saddr, data.sport, data.daddr, data.dport);
-        AddRetransmit(CorrectTcpPid(data.ProcessID, local, lport, remote, rport), data.size, remote);
+        AddRetransmit(CorrectTcpPid(data.ProcessID, local, lport, remote, rport), data.size, remote, data.TimeStamp);
     }
 
     /// <summary>
@@ -550,31 +608,201 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
         bool isUpload, IPAddress saddr, int sport, IPAddress daddr, int dport)
         => isUpload ? (saddr, sport, daddr, dport) : (daddr, dport, saddr, sport);
 
-    // 进程创建（含 rundown）：把身份抓进元数据缓存的身份表。data.TimeStamp 对 ProcessStart
-    // 就是创建时刻；对 DCStart 是会话启动时刻，但那类进程此刻还活着，RecordStart 会开句柄取到
-    // 权威启动时间，事件时间只在句柄失败时兜底。data.ImageFileName 可能是裸名或 NT 路径，
-    // RecordStart 内部统一收敛成去扩展名的显示名。
-    private void OnProcessStart(ProcessTraceData data)
+    private void OnProcessStart(ProcessTraceData data) =>
+        ApplyProcessStart((uint)data.ProcessID, data.ImageFileName, data.TimeStamp, data.UniqueProcessKey);
+
+    private void OnProcessRundown(ProcessTraceData data) =>
+        ApplyProcessStart((uint)data.ProcessID, data.ImageFileName, data.TimeStamp, data.UniqueProcessKey, rundown: true);
+
+    private void OnProcessStop(ProcessTraceData data) =>
+        ApplyProcessStop((uint)data.ProcessID, data.TimeStamp, data.UniqueProcessKey);
+
+    internal void ApplyProcessStart(uint pid, string image, DateTime eventTime, ulong processKey, bool rundown = false)
     {
-        if (data.ProcessID > 0)
+        if (pid <= 4 || pid > int.MaxValue)
         {
-            // 只入队，不在 ETW 派发线程上开句柄：rundown 时几百个 Start 若同步解析，
-            // 会把 TcpIp* 网络事件挤在后面，丢事件。解析在后台线程做（见 ProcessMetadataCache）。
-            _metadata.EnqueueStart((uint)data.ProcessID, data.ImageFileName, data.TimeStamp);
+            return;
+        }
+
+        var eventFileTime = eventTime.ToFileTimeUtc();
+        var identity = new ProcessMetadataCache.EventIdentity(image, eventFileTime, processKey);
+        lock (_generationGate)
+        {
+            if (_counters.TryGetValue(pid, out var current))
+            {
+                var currentStart = MatchStart(current);
+                if (eventFileTime < currentStart
+                    || (current.Identity is { } existing && processKey != 0 && existing.ProcessKey == processKey
+                        && (rundown || eventFileTime == existing.EventFileTime))
+                    || (current.Identity == null && currentStart != 0 && rundown))
+                {
+                    return; // 迟到的 Start 或同一实例的 rundown 不得切回旧代。
+                }
+                if (current.Identity == null && currentStart != 0 && current.StoppedAtFileTime == 0
+                    && (eventFileTime == currentStart || eventFileTime <= current.LiveObservedAtFileTime))
+                {
+                    // 实时表在该 Start 通知之后仍看到这次创建，说明只是 ETW 追上了同一代。
+                    current.Identity = identity;
+                }
+                else
+                {
+                    RetireCounter(pid, current, eventFileTime, explicitStart: true);
+                    _counters[pid] = new ProcessCounter { Identity = identity };
+                }
+            }
+            else
+            {
+                _counters[pid] = new ProcessCounter { Identity = identity };
+            }
+        }
+        _metadata.EnqueueStart(pid, identity);
+    }
+
+    internal void ApplyProcessStop(uint pid, DateTime eventTime, ulong processKey)
+    {
+        if (pid <= 4 || pid > int.MaxValue)
+        {
+            return;
+        }
+
+        var eventFileTime = eventTime.ToFileTimeUtc();
+        lock (_generationGate)
+        {
+            var current = _counters.GetOrAdd(pid, static _ => new ProcessCounter());
+            if (IsMatchingStop(current, eventFileTime, processKey))
+            {
+                MarkStopped(current, eventFileTime);
+            }
+            else if (_retired.TryGetValue(pid, out var retired))
+            {
+                foreach (var old in retired)
+                {
+                    if (IsMatchingStop(old, eventFileTime, processKey))
+                    {
+                        MarkStopped(old, eventFileTime);
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    private void OnProcessStop(ProcessTraceData data)
+    private static long MatchStart(ProcessCounter counter) => counter.ConfirmedStartTime != 0
+        ? counter.ConfirmedStartTime
+        : counter.Identity?.Resolved?.StartTimeUtcFileTime ?? counter.Identity?.EventFileTime ?? 0;
+
+    private static bool IsMatchingStop(ProcessCounter counter, long at, ulong processKey) =>
+        at >= (counter.Identity?.EventFileTime ?? MatchStart(counter))
+        && (counter.EndBeforeFileTime == 0 || at < counter.EndBeforeFileTime)
+        && (processKey == 0 || counter.Identity is not { ProcessKey: > 0 } identity || processKey == identity.ProcessKey);
+
+    private static void MarkStopped(ProcessCounter counter, long at)
     {
-        if (data.ProcessID > 0)
+        if (counter.StoppedAtFileTime == 0 || at < counter.StoppedAtFileTime)
         {
-            _metadata.EnqueueStop((uint)data.ProcessID);
+            counter.StoppedAtFileTime = at;
+            if (counter.LatestTrafficFileTime > at)
+            {
+                DiscardPending(counter);
+            }
         }
     }
 
-    private void Add(int pid, int size, bool isUpload, IPAddress remoteAddr, int remotePort)
+    private void RetireCounter(uint pid, ProcessCounter counter, long endBefore, bool explicitStart)
     {
-        if (_paused || pid <= 0 || size <= 0)
+        counter.EndBeforeFileTime = endBefore;
+        if (MatchStart(counter) is not (> 0) || MatchStart(counter) >= endBefore)
+        {
+            DiscardPending(counter);
+            return; // 没有可发布的旧身份或可验证的生命区间。
+        }
+
+        if (counter.LatestTrafficFileTime >= endBefore || (!explicitStart && counter.UnstampedTraffic))
+        {
+            // 缺少边界期间可能混入了新实例的流量；不能拆分的旧尾量不猜归属。
+            DiscardPending(counter);
+        }
+        counter.RetiredAtMs = Environment.TickCount64;
+        if (!_retired.TryGetValue(pid, out var retired))
+        {
+            _retired.Add(pid, retired = []);
+        }
+        retired.Add(counter);
+    }
+
+    private static void DiscardPending(ProcessCounter counter)
+    {
+        counter.DownloadTotal = counter.LastDownloadTotal;
+        counter.UploadTotal = counter.LastUploadTotal;
+        counter.RetransmitTotal = counter.LastRetransmitTotal;
+        counter.LatestTrafficFileTime = 0;
+        counter.UnstampedTraffic = false;
+        counter.DiscardVersion++;
+        counter.EndpointWindow?.Clear();
+        counter.TopBytes = 0;
+        counter.TopPort = 0;
+        counter.TopAddr = null;
+    }
+
+    // 调用方持有 _generationGate；未能证明是旧代的时间戳不能落入当前 PID。
+    private ProcessCounter? GetTrafficCounter(uint pid, long at)
+    {
+        if (!_counters.TryGetValue(pid, out var counter))
+        {
+            // 维护可能刚删除已退出的当前代，但更早的已知代仍在宽限期内。
+            if (_retired.TryGetValue(pid, out var retired)
+                && at != 0 && at < retired[^1].EndBeforeFileTime)
+            {
+                return FindRetired(retired, at);
+            }
+            counter = new ProcessCounter { FirstObservedFileTime = at != 0 ? at : DateTime.UtcNow.ToFileTimeUtc() };
+            _counters[pid] = counter;
+        }
+
+        if (at != 0 && at < MatchStart(counter))
+        {
+            return _retired.TryGetValue(pid, out var retired) ? FindRetired(retired, at) : null;
+        }
+        if (counter.StoppedAtFileTime != 0 && (at == 0 || at > counter.StoppedAtFileTime))
+        {
+            return null;
+        }
+        return counter;
+    }
+
+    private static ProcessCounter? FindRetired(List<ProcessCounter> retired, long at)
+    {
+        for (var i = retired.Count - 1; i >= 0; i--)
+        {
+            var old = retired[i];
+            if (at >= MatchStart(old) && at < old.EndBeforeFileTime
+                && (old.StoppedAtFileTime == 0 || at <= old.StoppedAtFileTime))
+            {
+                return old;
+            }
+        }
+        return null;
+    }
+
+    private static void NoteTrafficTime(ProcessCounter counter, long at)
+    {
+        if (at == 0)
+        {
+            counter.UnstampedTraffic = true;
+        }
+        else
+        {
+            counter.LatestTrafficFileTime = Math.Max(at, counter.LatestTrafficFileTime);
+            if (counter.FirstObservedFileTime == 0 || at < counter.FirstObservedFileTime)
+            {
+                counter.FirstObservedFileTime = at;
+            }
+        }
+    }
+
+    internal void Add(int pid, int size, bool isUpload, IPAddress remoteAddr, int remotePort, DateTime? eventTime = null)
+    {
+        if (IsPaused || pid <= 0 || size <= 0)
         {
             return;
         }
@@ -587,17 +815,24 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
             return;
         }
 
-        var counter = _counters.GetOrAdd((uint)pid, static _ => new ProcessCounter());
-        if (isUpload)
+        var at = eventTime?.ToFileTimeUtc() ?? 0;
+        lock (_generationGate)
         {
-            Interlocked.Add(ref counter.UploadTotal, size);
+            if (GetTrafficCounter((uint)pid, at) is not { } counter)
+            {
+                return;
+            }
+            NoteTrafficTime(counter, at);
+            if (isUpload)
+            {
+                counter.UploadTotal += size;
+            }
+            else
+            {
+                counter.DownloadTotal += size;
+            }
+            TrackEndpoint(counter, remoteAddr, remotePort, size);
         }
-        else
-        {
-            Interlocked.Add(ref counter.DownloadTotal, size);
-        }
-
-        TrackEndpoint(counter, remoteAddr, remotePort, size);
     }
 
     /// <summary>
@@ -606,13 +841,13 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     /// 但**校正用键要本地与远端都传**，因为连接表是按双向四元组建的。
     /// </summary>
     private void AddTcp(int headerPid, int size, bool isUpload,
-                        IPAddress localAddr, int localPort, IPAddress remoteAddr, int remotePort)
+                        IPAddress localAddr, int localPort, IPAddress remoteAddr, int remotePort, DateTime eventTime)
     {
-        if (_paused || size <= 0)
+        if (IsPaused || size <= 0)
         {
             return;
         }
-        Add(CorrectTcpPid(headerPid, localAddr, localPort, remoteAddr, remotePort), size, isUpload, remoteAddr, remotePort);
+        Add(CorrectTcpPid(headerPid, localAddr, localPort, remoteAddr, remotePort), size, isUpload, remoteAddr, remotePort, eventTime);
     }
 
     /// <summary>
@@ -652,10 +887,8 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
 
     /// <summary>
     /// 对端热度窗口：每个快照周期一个窗口，窗口内按 IP 累计字节，纪录保持者即「对端」。
-    /// 只在 ETW 回调线程执行（session.Source.Process() 单线程派发），字典不需要并发保护；
-    /// 快照线程只读 TopAddr/TopPort 两个 volatile 值，读完把 WindowId 推进一格，
-    /// 本线程下一次事件进来时发现窗口代数不一致就清表重计（读写双方各忍半帧偏差，显示用途可接受）。
-    /// IP 直接用 IPAddress 做字典键（避免每事件 ToString 分配），只在刷新纪录时转一次字符串。
+    /// 调用方持有 _generationGate。取样推进 WindowId，下一次事件到达时清表重计。
+    /// IP 直接用 IPAddress 做字典键（避免每事件 ToString 分配）。
     /// </summary>
     private void TrackEndpoint(ProcessCounter counter, IPAddress? remoteAddr, int remotePort, int size)
     {
@@ -686,9 +919,9 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
         }
     }
 
-    private void AddRetransmit(int pid, int size, IPAddress remoteAddr)
+    internal void AddRetransmit(int pid, int size, IPAddress remoteAddr, DateTime? eventTime = null)
     {
-        if (_paused || pid <= 0 || size <= 0)
+        if (IsPaused || pid <= 0 || size <= 0)
         {
             return;
         }
@@ -700,8 +933,15 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
             return;
         }
 
-        var counter = _counters.GetOrAdd((uint)pid, static _ => new ProcessCounter());
-        Interlocked.Add(ref counter.RetransmitTotal, size);
+        var at = eventTime?.ToFileTimeUtc() ?? 0;
+        lock (_generationGate)
+        {
+            if (GetTrafficCounter((uint)pid, at) is { } counter)
+            {
+                NoteTrafficTime(counter, at);
+                counter.RetransmitTotal += size;
+            }
+        }
     }
 
     /// <summary>
@@ -768,9 +1008,20 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
         return written == 4 && b[0] == 127;
     }
 
-    public TrafficSnapshot GetSnapshot()
+    public TrafficSnapshot GetSnapshot() => GetSnapshot(out _);
+
+    TrafficSnapshot ISnapshotSource.GetSnapshot(out long? activeTimestamp) => GetSnapshot(out activeTimestamp);
+
+    private TrafficSnapshot GetSnapshot(out long? activeTimestamp)
     {
-        var paused = _paused;
+        long pauseVersion;
+        lock (_pauseGate)
+        {
+            pauseVersion = _pauseVersion;
+            var now = (pauseVersion & 1) != 0 ? _pauseStarted : _clock.GetTimestamp();
+            activeTimestamp = now - _pausedTicks;
+        }
+        var paused = (pauseVersion & 1) != 0;
         // 基线标志本帧读一次。两个来源取「或」：连接级（UI 换客户端）与会话级
         // （采集端自己刚起来，累计值里含着停机期间的全部增量）。任一成立都要走基线，
         // 否则那一帧的增量就是个假尖峰。
@@ -802,7 +1053,34 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
             return snapshot;
         }
 
-        var processes = new List<ProcessTraffic>(_counters.Count);
+        // 先取计数，再查实时启动时间。不能用 TTL 里的旧身份验证更晚收进计数器的字节。
+        var captured = new List<(uint Pid, ProcessCounter Counter, long Down, long Up, long Retransmit, int DiscardVersion)>();
+        lock (_generationGate)
+        {
+            foreach (var (pid, counter) in _counters)
+            {
+                Capture(pid, counter);
+            }
+            if (!paused)
+            {
+                foreach (var (pid, retired) in _retired)
+                {
+                    foreach (var counter in retired)
+                    {
+                        if (HasPending(counter))
+                        {
+                            Capture(pid, counter);
+                        }
+                    }
+                }
+                PruneRetired();
+            }
+        }
+        void Capture(uint pid, ProcessCounter counter) => captured.Add((pid, counter,
+            counter.DownloadTotal, counter.UploadTotal, counter.RetransmitTotal, counter.DiscardVersion));
+        var liveObservedAt = !paused && captured.Count > 0 ? _clock.GetUtcNow().ToFileTime() : 0;
+        var liveProcesses = liveObservedAt != 0 ? _readLiveProcesses() : null;
+        var processes = new List<ProcessTraffic>(captured.Count);
         ulong totalDown = 0, totalUp = 0;
         Dictionary<string, string>? iconUpdates = null;
 
@@ -815,96 +1093,76 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
             _iconPathsSent.Clear();
         }
 
-        foreach (var (pid, counter) in _counters)
+        foreach (var (pid, counter, down, up, retransmit, discardVersion) in captured)
         {
-            long down = Interlocked.Read(ref counter.DownloadTotal);
-            long up = Interlocked.Read(ref counter.UploadTotal);
-            long retransmit = Interlocked.Read(ref counter.RetransmitTotal);
-
-            long downDelta, upDelta, retransmitDelta;
-            if (paused)
+            long downDelta = 0, upDelta = 0, retransmitDelta = 0;
+            IPAddress? topAddr;
+            int topPort;
+            lock (_generationGate)
             {
-                // 暂停时冻结增量：不推进 LastTotal，速率显示 0，但累计值保持。
-                // 暂停期间 Add 已短路，计数不会再增长；恢复后增量从冻结点继续。
-                downDelta = 0;
-                upDelta = 0;
-                retransmitDelta = 0;
-            }
-            else
-            {
-                // 元数据解析与 PID 复用检测放到快照线程，回调内不做进程查询。
-                var meta = _metadata.Get(pid);
-                if (meta.Alive
-                    && counter.StartTimeUtcFileTime != 0
-                    && meta.StartTimeUtcFileTime != counter.StartTimeUtcFileTime)
+                if (counter.DiscardVersion != discardVersion)
                 {
-                    _logger.LogInformation("PID {Pid} 被新进程复用，重置计数", pid);
-                    // 减「刚才读到的量」而不是 Exchange 到 0：Read（上面 down/up）与这里之间若有
-                    // ETW 回调 Add 进来，Exchange(0) 会连它一起抹掉（丢字节）。Interlocked.Add(-已读值)
-                    // 只回退已计入旧进程的部分，之后到达的增量留作新进程的起始计数，下一帧成为正增量。
-                    Interlocked.Add(ref counter.DownloadTotal, -down);
-                    Interlocked.Add(ref counter.UploadTotal, -up);
-                    Interlocked.Add(ref counter.RetransmitTotal,
-                        -Interlocked.Read(ref counter.RetransmitTotal));
-                    down = 0;
-                    up = 0;
-                    retransmit = 0;
+                    continue; // 生命周期边界在读取实时表时到达，刚才取到的是无法拆分的混合流量。
                 }
-
-                counter.StartTimeUtcFileTime = meta.StartTimeUtcFileTime;
-                if (!string.IsNullOrEmpty(meta.Name))
+                if (paused && counter.EndBeforeFileTime != 0)
                 {
-                    counter.Name = meta.Name;
+                    continue;
                 }
-
-                if (!string.IsNullOrEmpty(meta.Path))
+                if (!paused)
                 {
-                    counter.Path = meta.Path;
-                }
-
-                if (baseline)
-                {
-                    // 基线帧：只把基线拉到当前值，速率报 0。
-                    // 这一帧的「上一帧」可能是几分钟前（UI 断开期间），
-                    // 用它的增量当 1 秒的速率没有意义 —— 见 ResetRateBaseline。
-                    // 会话首帧还要把这段增量记下来给日志：它是停机期间的真实流量，
-                    // 只是无从知道分布在哪几分钟（见 _sessionBaselinePending）。
-                    if (_sessionBaselinePending)
+                    if (!TryResolveCounter(pid, counter, liveProcesses, liveObservedAt, out var alive)
+                        || counter.DiscardVersion != discardVersion)
                     {
-                        sessionBaselineDropped += Math.Max(0, down - counter.LastDownloadTotal);
-                        sessionBaselineDroppedUp += Math.Max(0, up - counter.LastUploadTotal);
-                    }
-                    downDelta = 0;
-                    upDelta = 0;
-                    // 重传同理：基线帧不报增量，否则会把 UI 断开那段时间的重传
-                    // 一次性算进「这一秒」，界面跳出一个巨大的重传数。
-                    retransmitDelta = 0;
-                }
-                else
-                {
-                    downDelta = down - counter.LastDownloadTotal;
-                    upDelta = up - counter.LastUploadTotal;
-                    retransmitDelta = retransmit - counter.LastRetransmitTotal;
-                }
-
-                counter.LastRetransmitTotal = retransmit;
-
-                counter.LastDownloadTotal = down;
-                counter.LastUploadTotal = up;
-
-                // 进程已退出且连续多帧无流量时移除，避免字典随会话无限增长。
-                if (!meta.Alive && downDelta == 0 && upDelta == 0)
-                {
-                    if (++counter.StaleFrames >= PruneAfterSnapshots)
-                    {
-                        _counters.TryRemove(pid, out _);
                         continue;
                     }
+                    var retired = counter.EndBeforeFileTime != 0;
+                    if (baseline)
+                    {
+                        if (_sessionBaselinePending)
+                        {
+                            sessionBaselineDropped += Math.Max(0, down - counter.LastDownloadTotal);
+                            sessionBaselineDroppedUp += Math.Max(0, up - counter.LastUploadTotal);
+                        }
+                    }
+                    else
+                    {
+                        downDelta = down - counter.LastDownloadTotal;
+                        upDelta = up - counter.LastUploadTotal;
+                        retransmitDelta = retransmit - counter.LastRetransmitTotal;
+                    }
+
+                    counter.LastDownloadTotal = down;
+                    counter.LastUploadTotal = up;
+                    counter.LastRetransmitTotal = retransmit;
+                    var hasDelta = downDelta != 0 || upDelta != 0 || retransmitDelta != 0;
+                    if (retired && !hasDelta)
+                    {
+                        continue; // 退休实例只发布尚未结算的字节，基线帧直接拉平旧尾量。
+                    }
+                    if (!retired && !alive && !hasDelta)
+                    {
+                        if (++counter.StaleFrames >= PruneAfterSnapshots && !HasPending(counter))
+                        {
+                            _counters.TryRemove(new KeyValuePair<uint, ProcessCounter>(pid, counter));
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        counter.StaleFrames = 0;
+                    }
                 }
-                else
-                {
-                    counter.StaleFrames = 0;
-                }
+
+                // 与这次结算一起滚动各实例独立的对端窗口。
+                topAddr = counter.TopAddr;
+                topPort = counter.TopPort;
+                counter.WindowId++;
+            }
+
+            // Start/rundown 也为尚未用网的进程记录边界，但不把这些进程推给 UI。
+            if (down == 0 && up == 0 && retransmit == 0)
+            {
+                continue;
             }
 
             // 图标增量下发：路径首次出现时下发一次，之后不再重复；未下发过的帧不带
@@ -925,12 +1183,6 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
                     iconUpdates[counter.Path] = icon;
                 }
             }
-
-            // 对端：读两个 volatile 值后把窗口推进一格，下一个事件周期自动重计。
-            // 只有真正有过事件的进程才有端点；纯空闲行保持为空，UI 显示「—」。
-            var topAddr = Volatile.Read(ref counter.TopAddr);
-            var topPort = Volatile.Read(ref counter.TopPort);
-            Interlocked.Increment(ref counter.WindowId);
 
             processes.Add(new ProcessTraffic
             {
@@ -982,9 +1234,80 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
         // 传 baseline/paused：这条路径也要遵守基线与暂停语义，否则重连首帧会把断开
         // 期间的接口存量当成一帧未归因流量报出去（假尖峰），暂停时真实接口流量会以
         // 「系统/未归因」的名义冒出来 —— 与每进程速率路径同源的两个坑。
-        ComputeUnattributed(snapshot, baseline, paused);
+        ComputeUnattributed(snapshot, baseline, pauseVersion);
 
         return snapshot;
+    }
+
+    private bool TryResolveCounter(uint pid, ProcessCounter counter,
+        Dictionary<uint, (string Name, long StartTimeUtcFileTime)>? liveProcesses, long liveObservedAt, out bool alive)
+    {
+        var identity = counter.Identity;
+        var stoppedAt = counter.StoppedAtFileTime;
+        var resolved = identity?.Resolved;
+        var confirmed = counter.ConfirmedStartTime != 0
+            ? counter.ConfirmedStartTime : resolved?.StartTimeUtcFileTime ?? 0;
+
+        var liveMatches = false;
+        if (counter.EndBeforeFileTime == 0 && liveProcesses != null && liveProcesses.TryGetValue(pid, out var live)
+            && live.StartTimeUtcFileTime > 0)
+        {
+            var start = MatchStart(counter);
+            var boundary = confirmed != 0 ? confirmed : identity?.EventFileTime
+                ?? (stoppedAt != 0 ? stoppedAt : counter.FirstObservedFileTime);
+            if (boundary != 0 && live.StartTimeUtcFileTime > boundary)
+            {
+                // 实时表比已派发的 ETW 事件更新。用新代实际创建时间封住旧代；
+                // 仅保留没有混入边界之后流量的旧尾量。未知或混合的旧计数不输出。
+                RetireCounter(pid, counter, live.StartTimeUtcFileTime, explicitStart: false);
+                _counters.TryUpdate(pid, new ProcessCounter
+                {
+                    ConfirmedStartTime = live.StartTimeUtcFileTime,
+                    StartTimeUtcFileTime = live.StartTimeUtcFileTime,
+                    LiveObservedAtFileTime = liveObservedAt,
+                    Name = live.Name,
+                }, counter);
+                if (start == 0)
+                {
+                    alive = false;
+                    return false;
+                }
+            }
+            else if (confirmed == 0 || live.StartTimeUtcFileTime == confirmed)
+            {
+                confirmed = live.StartTimeUtcFileTime;
+                counter.LiveObservedAtFileTime = liveObservedAt;
+                liveMatches = true;
+                counter.Name = live.Name.Length > 0 ? live.Name : (identity?.Image ?? counter.Name);
+            }
+        }
+
+        alive = counter.EndBeforeFileTime == 0 && stoppedAt == 0
+            && (liveMatches || ((identity != null || confirmed != 0) && (liveProcesses == null || liveProcesses.Count == 0)));
+        if (identity != null && counter.Name.Length == 0)
+        {
+            counter.Name = resolved is { Name.Length: > 0 } resolvedMeta ? resolvedMeta.Name : identity.Image;
+        }
+        else if (pid <= 4 && !liveMatches)
+        {
+            var meta = _metadata.Get(pid);
+            alive = stoppedAt == 0 && meta.Alive;
+            confirmed = meta.StartTimeUtcFileTime;
+            counter.Name = meta.Name;
+            counter.Path = meta.Path;
+        }
+
+        counter.ConfirmedStartTime = confirmed;
+        if (counter.StartTimeUtcFileTime == 0)
+        {
+            // 首次发布后保持历史身份键不变，延迟解析只补路径。
+            counter.StartTimeUtcFileTime = confirmed != 0 ? confirmed : identity?.EventFileTime ?? 0;
+        }
+        if (resolved is { Path.Length: > 0 } enriched && enriched.StartTimeUtcFileTime == confirmed)
+        {
+            counter.Path = enriched.Path;
+        }
+        return true;
     }
 
     /// <summary>
@@ -992,6 +1315,7 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     /// 只在快照线程访问。
     /// </summary>
     private InterfaceCounters.Sample? _lastInterfaceSample;
+    private long _lastInterfacePauseVersion;
 
     /// <summary>
     /// 算本帧「系统/未归因」流量 = 接口增量 − 已归因的进程合计。
@@ -1004,60 +1328,42 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     /// 会让增量偏小。负的「未归因流量」是个没有意义的读数，显示出来只会让人以为坏了。
     /// 钳位而不是丢弃：正的差额（正常情形）照常给出。
     ///
-    /// <paramref name="baseline"/>/<paramref name="paused"/> 让这条路径与每进程速率
-    /// 路径遵守同样的语义：
-    ///   · 基线帧（会话首帧 / UI 重连首帧）只把接口基准拉到当前值、不给读数 ——
-    ///     否则重连时的「上一帧」是断开期间几分钟前的采样，其增量横跨整段断开间隙
-    ///     （可能几个 GB），而此帧进程合计为 0，会算出一个巨大的假「未归因流量」。
-    ///   · 暂停帧接口基准继续推进（否则恢复监控首帧又会攒出尖峰），但未归因流量
-    ///     冻结为 0，与每进程速率报 0 一致 —— 暂停期间的真实流量不该以未归因冒出来。
+    /// 连接/会话基线帧或跨暂停切换的区间只重建基准，不给读数。
+    /// 没有切换的连续暂停帧保持零，恢复后首个完整的运行区间再计算差额。
     /// </summary>
-    private void ComputeUnattributed(TrafficSnapshot snapshot, bool baseline, bool paused)
+    private void ComputeUnattributed(TrafficSnapshot snapshot, bool baseline, long pauseVersion)
     {
-        var sample = InterfaceCounters.Read();
-        if (sample is not { } now)
+        var sample = _readInterfaceSample();
+        if (sample is not { } now || Volatile.Read(ref _pauseVersion) != pauseVersion)
         {
-            // 拿不到接口计数：如实报「不可信」，让 UI 显示破折号而不是 0。
-            // 同时把上一个采样作废 —— 否则下次拿到计数时，增量会横跨这段空窗，
-            // 变成一个虚高的差额。
+            // 采样失败或切换发生在帧内，无法确定接口读数属于哪一侧，不能拿来做基准。
             _lastInterfaceSample = null;
             snapshot.UnattributedKnown = false;
             return;
         }
 
-        if (baseline)
-        {
-            // 基线帧：只把接口基准拉到当前值，本帧不给读数（报 0 会被读成
-            // 「全部归因成功」）。见上方 summary 的重连假尖峰说明。
-            _lastInterfaceSample = now;
-            snapshot.UnattributedKnown = false;
-            return;
-        }
-
-        if (paused)
-        {
-            // 暂停帧：基准继续推进以免恢复时攒出尖峰，但未归因流量按暂停语义冻结为 0。
-            _lastInterfaceSample = now;
-            snapshot.UnattributedKnown = true;
-            snapshot.UnattributedDownloadBytes = 0;
-            snapshot.UnattributedUploadBytes = 0;
-            return;
-        }
-
-        if (_lastInterfaceSample is not { } prev)
-        {
-            // 首次采样（或刚经历一次失败）：没有基准就算不出增量。
-            // 记下基准但本帧不给读数 —— 报 0 会被读成「全部归因成功」。
-            _lastInterfaceSample = now;
-            snapshot.UnattributedKnown = false;
-            return;
-        }
-
+        var previous = _lastInterfaceSample;
+        var previousPauseVersion = _lastInterfacePauseVersion;
         _lastInterfaceSample = now;
+        _lastInterfacePauseVersion = pauseVersion;
+
+        if (baseline || previousPauseVersion != pauseVersion || previous is not { } prev)
+        {
+            snapshot.UnattributedKnown = false;
+            return;
+        }
+
+        if ((pauseVersion & 1) != 0)
+        {
+            snapshot.UnattributedKnown = true;
+            return;
+        }
 
         // 接口重连/计数器回绕会让 now < prev。此时的差值是垃圾数，这一帧直接不给读数
         //（UnattributedKnown=false，UI 显示破折号），下一帧以新基准重新计算。
-        if (now.Received < prev.Received || now.Sent < prev.Sent)
+        // 接口集合换过一遍（Generation 变了）同理：新进来的网卡带着开机以来的全部累计量，
+        // 不拦的话会算出一个几 GB 的假「未归因」尖峰。
+        if (now.Generation != prev.Generation || now.Received < prev.Received || now.Sent < prev.Sent)
         {
             snapshot.UnattributedKnown = false;
             return;
@@ -1228,12 +1534,21 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
     /// <summary>每个 PID 的累计计数与快照增量辅助状态。</summary>
     private sealed class ProcessCounter
     {
-        // 累计值：由 ETW 回调线程用 Interlocked 更新，快照线程读取。
+        public ProcessMetadataCache.EventIdentity? Identity;
+        public long FirstObservedFileTime;
+        public long StoppedAtFileTime;
+        public long ConfirmedStartTime;
+        public long LiveObservedAtFileTime;
+        public long EndBeforeFileTime;
+        public long RetiredAtMs;
+        public long LatestTrafficFileTime;
+        public bool UnstampedTraffic;
+        public int DiscardVersion;
+
+        // 计数、退役和快照基线在 _generationGate 内一并推进。
         public long DownloadTotal;
         public long UploadTotal;
         public long RetransmitTotal;
-
-        // 以下字段仅在快照线程访问（GetSnapshot 单线程调用）。
         public long LastDownloadTotal;
         public long LastUploadTotal;
         /// <summary>上一帧的重传累计值，用来算本帧重传增量（与上面两个同理）。</summary>

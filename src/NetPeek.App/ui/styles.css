@@ -1495,12 +1495,6 @@ span.rank-icon {
 }
 .srow > .sval.note { margin: 0; }
 
-/* 「背景」分区在皮肤不是「跟随背景图」时的空态说明：#imageSkinBlock 一 hidden
-   就露出来。选择器挂在兄弟关系上，所以显隐跟着 theme-ui 已有的 hidden 走，
-   不需要第二处 JS 去同步（两处状态源必然会漂）。 */
-.bg-needs-skin { display: none; }
-#imageSkinBlock[hidden] ~ .bg-needs-skin { display: block; }
-
 .field-inline { flex: none; }
 .field-inline select { min-width: 170px; }
 /* 下拉与滑杆撑满控件列：这两个是列宽的定义者，让它们左右都贴住列边，
@@ -1893,6 +1887,42 @@ input[type="number"]:hover, input[type="date"]:hover {
   border-radius: var(--r-m);
 }
 .ai-fields .btn { margin-top: 4px; }
+.ai-fields .field .btn { margin-top: 0; flex: none; }
+/* 标签固定一列：「接口地址」「API Key」「模型」宽度不一，flex 下各行输入框左缘参差。
+   grid 里标签的文字节点会成为匿名网格项，自动落进第一列 */
+.ai-fields .field {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  white-space: nowrap;
+}
+.ai-fields .field.has-action { grid-template-columns: 56px minmax(0, 1fr) auto; }
+.ai-fields .field .sel { min-width: 0; }
+.ai-fields .field .sel-btn { width: 100%; }
+.ai-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+/* 「获取列表」拉回来的模型：点一下填进模型框。用按钮而不是 datalist ——
+   datalist 的弹层是 OS 画的，和 select-menu.js 替换掉原生 select 是同一个理由 */
+.ai-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+  margin: 4px 0 8px;
+}
+.ai-models button {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-family: var(--font-num);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.ai-models button:hover { color: var(--text); border-color: color-mix(in srgb, var(--sel-bar) 55%, var(--line)); }
+.ai-models button.is-on { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+.ai-models .note { margin: 0; }
 
 .slider { display: flex; align-items: center; gap: 10px; min-width: 220px; flex: none; }
 .slider input[type="range"] {
@@ -2137,8 +2167,9 @@ input[type="number"]:hover, input[type="date"]:hover {
 .screen:not([hidden]) { animation: screen-in 160ms var(--ease); }
 .sgroup:not([hidden]) { animation: screen-in 160ms var(--ease); }
 .hist-custom-range:not([hidden]) { animation: sel-pop-in var(--t-fast) var(--ease); }
-/* 皮肤卡点选「跟随背景图」时，专属块就地淡入 —— 布局突现变滑入 */
-.image-skin-block:not([hidden]) { animation: screen-in 160ms var(--ease); }
+/* 选壁纸 / 移除壁纸时调参块就地淡入或收起 —— 布局突现变滑入（壁纸块本身
+   常显，不再按皮肤整块显隐；动画只挂在真正会出现的调参块上） */
+#bgTuneBlock:not([hidden]) { animation: screen-in 160ms var(--ease); }
 
 /* 开机入场：一次性的 260ms 上升淡入，导轨 → 顶栏 → 图表 → 表格 → 右栏三卡
    依次 40ms 递进。backwards 让有延迟的元素在等待期保持隐藏，不闪中间态。

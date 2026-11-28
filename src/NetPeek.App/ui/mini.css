@@ -698,3 +698,7 @@ html.has-bg {
      液面仍然是弯的（不是原来的水平直边），只是不再漂移。 */
   .orb-wave-track { animation: none; }
 }
+
+/* 球空或暂停时液面停住（见 mini.js syncWave）。放在媒体查询之后、用 play-state
+   而不是 animation: none：恢复流动时接着停下的相位走，不会跳回起点。 */
+.orb.is-still .orb-wave-track { animation-play-state: paused; }

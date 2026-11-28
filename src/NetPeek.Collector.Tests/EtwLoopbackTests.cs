@@ -22,11 +22,15 @@ namespace NetPeek.Collector.Tests;
 public class EtwLoopbackTests
 {
     [Theory]
+    [InlineData("127.0.0.0")]
     [InlineData("127.0.0.1")]
     [InlineData("127.0.0.53")]   // systemd-resolved 那种非 .1 的回环地址
     [InlineData("127.255.255.254")] // 整个 127/8 都是回环，不能只认 127.0.0.1
+    [InlineData("127.255.255.255")]
     [InlineData("::1")]
+    [InlineData("::ffff:127.0.0.0")]
     [InlineData("::ffff:127.0.0.1")] // IPv4-mapped：双栈 socket 上常见的形态
+    [InlineData("::ffff:127.255.255.255")]
     public void Loopback_addresses_are_detected(string ip)
     {
         Assert.True(EtwSnapshotSource.IsLoopback(IPAddress.Parse(ip)), $"{ip} 应判为回环");
@@ -34,6 +38,11 @@ public class EtwLoopbackTests
 
     [Theory]
     [InlineData("0.0.0.0")]
+    [InlineData("126.255.255.255")]
+    [InlineData("128.0.0.0")]
+    [InlineData("::ffff:126.255.255.255")]
+    [InlineData("::ffff:128.0.0.0")]
+    [InlineData("::127.0.0.1")]
     [InlineData("192.168.100.100")]
     [InlineData("116.129.226.27")]   // 实测 idea64 连的那台
     [InlineData("8.8.8.8")]
@@ -45,6 +54,38 @@ public class EtwLoopbackTests
     public void Non_loopback_addresses_are_not_flagged(string ip)
     {
         Assert.False(EtwSnapshotSource.IsLoopback(IPAddress.Parse(ip)), $"{ip} 不应判为回环");
+    }
+
+    [Fact]
+    public void Loopback_checks_do_not_allocate_for_preparsed_addresses()
+    {
+        IPAddress[] addresses =
+        [
+            IPAddress.Parse("127.0.0.53"), IPAddress.Parse("192.0.2.1"),
+            IPAddress.Parse("::ffff:127.0.0.53"), IPAddress.Parse("::ffff:192.0.2.1"),
+            IPAddress.IPv6Loopback, IPAddress.Parse("2001:db8::1"),
+        ];
+
+        int CountLoopbacks()
+        {
+            var count = 0;
+            for (var i = 0; i < 10_000; i++)
+            {
+                foreach (var address in addresses)
+                {
+                    if (EtwSnapshotSource.IsLoopback(address)) count++;
+                }
+            }
+            return count;
+        }
+
+        _ = CountLoopbacks(); // 预热；不把解析地址或测试断言算进检查的开销。
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var found = CountLoopbacks();
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(30_000, found);
+        Assert.Equal(0L, allocated);
     }
 
     [Fact]

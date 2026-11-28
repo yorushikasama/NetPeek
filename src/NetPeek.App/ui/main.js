@@ -83,11 +83,8 @@ let todayBase = { down: 0, up: 0 };  // 今日已落库的字节数（启动时�
 let todayDelta = { down: 0, up: 0 }; // 启动之后累加的字节数
 let todayStamp = new Date().toDateString();
 
-// 总带宽 60 秒环形缓冲
-const samples = [];            // { t, down, up }
-// 每个进程的 60 秒速率环形缓冲。键用 PID + 启动时刻：PID 会被系统复用，
-// 只按 PID 存会把新进程接到上一个进程的曲线尾巴上（后端历史聚合同样按这两项）。
-const procHist = new Map();    // "pid:startMs" -> { t: [], down: [], up: [] }
+// 两张实时图共用最近 60 秒的采样帧。进程键用 PID + 启动时刻，避免 PID 复用串线。
+const samples = [];            // { t, down, up, processes: Map<pid:startMs, [down, up]> }
 
 // 图标缓存：path -> dataURL。图标不再逐帧随进程下发（32px base64 每个 2–5KB，
 // 每秒全量搬一遍是白扔的开销），采集端只在路径首次出现时发 IconUpdates，
@@ -142,7 +139,7 @@ function histKey(p) {
 // 各写一份迟早漂移成三套档位。这里只是把当前的 rateUnit 绑上去。
 
 const _K = window.NetPeekCommon;
-const UNATTR = _K.UNATTR;
+const { UNATTR, bytesPerSecond } = _K;
 
 function fmtRate(bps) { return _K.fmtRate(bps, rateUnit); }
 function fmtBytes(bytes) { return _K.fmtBytes(bytes, rateUnit); }
@@ -208,25 +205,19 @@ function fmtDuration(sec) {
 // ===== 采样缓冲 =====
 
 function pushSamples(snap) {
-  const t = (snap.TimestampUnixMs || Date.now()) / 1000;
-  samples.push({ t, down: snap.TotalDownloadBytes || 0, up: snap.TotalUploadBytes || 0 });
-  while (samples.length > WINDOW_SECS) samples.shift();
-
-  const seen = new Set();
+  const t = snap.TimestampUnixMs || Date.now();
+  const ms = snap.SampleDurationMs;
+  const processes = new Map();
   for (const p of snap.Processes || []) {
-    const k = histKey(p);
-    seen.add(k);
-    let h = procHist.get(k);
-    if (!h) { h = { t: [], down: [], up: [] }; procHist.set(k, h); }
-    h.t.push(t);
-    h.down.push(p.DownloadBytes || 0);
-    h.up.push(p.UploadBytes || 0);
-    if (h.t.length > WINDOW_SECS) { h.t.shift(); h.down.shift(); h.up.shift(); }
+    processes.set(histKey(p), [bytesPerSecond(p.DownloadBytes, ms), bytesPerSecond(p.UploadBytes, ms)]);
   }
-  // 采集端约 30 帧后移除退出的进程；这里再等到 60 秒无更新才丢历史
-  for (const [k, h] of procHist) {
-    if (!seen.has(k) && h.t.length && t - h.t[h.t.length - 1] > WINDOW_SECS) procHist.delete(k);
-  }
+  const previous = samples.at(-1);
+  if (previous && t < previous.t) samples.length = 0; // 系统时钟回拨，重新开始时间窗
+  else if (previous && t === previous.t) samples.pop(); // 同一毫秒只保留最新帧
+  samples.push({ t, down: bytesPerSecond(snap.TotalDownloadBytes, ms), up: bytesPerSecond(snap.TotalUploadBytes, ms), processes });
+  const cutoff = t - WINDOW_SECS * 1000;
+  while (samples[0].t < cutoff) samples.shift();
+  return t;
 }
 
 // 今日合计：启动时以历史库当日已落库量为底，之后累加每帧增量。
@@ -505,8 +496,9 @@ function blankRates() {
 }
 
 function renderTopbar(snap) {
-  const down = splitUnit(fmtRate(snap.TotalDownloadBytes || 0));
-  const up = splitUnit(fmtRate(snap.TotalUploadBytes || 0));
+  const ms = snap.SampleDurationMs;
+  const down = splitUnit(fmtRate(bytesPerSecond(snap.TotalDownloadBytes, ms)));
+  const up = splitUnit(fmtRate(bytesPerSecond(snap.TotalUploadBytes, ms)));
   els.totalDownValue.textContent = down.value;
   els.totalDownUnit.textContent = down.unit;
   els.totalUpValue.textContent = up.value;
@@ -823,7 +815,7 @@ function shareOf(p, peak) {
   return { pct, dir: dn >= up ? 'down' : 'up' };
 }
 
-function updateRow(tr, p, peakTotal) {
+function updateRow(tr, p, peakTotal, durationMs) {
   const r = tr.refs;
   const name = p.Name || '(系统/未归因)';
   const icon = iconOf(p);
@@ -849,8 +841,8 @@ function updateRow(tr, p, peakTotal) {
   if (r.nameCell.dataset.copy !== name) r.nameCell.dataset.copy = name;
   updatePeerCell(r.peer, p);
   r.pid.textContent = viewMode === 'app' ? `${p.Pid} 个进程` : p.Pid;
-  setRateCell(r.down, fmtRate(p.DownloadBytes || 0));
-  setRateCell(r.up, fmtRate(p.UploadBytes || 0));
+  setRateCell(r.down, fmtRate(bytesPerSecond(p.DownloadBytes, durationMs)));
+  setRateCell(r.up, fmtRate(bytesPerSecond(p.UploadBytes, durationMs)));
 
   // 近 24 小时（历史库）：与右边两列不同，这是「累计量」不是「速率」——
   // 单位里没有 /s，量级也大两三个档，两者靠单位就能分开读。
@@ -988,7 +980,7 @@ function renderTable(snap) {
       tr = rowNodes.get(key);
       if (!tr) { tr = buildRow(key); rowNodes.set(key, tr); }
       tr.procData = item.p;
-      updateRow(tr, item.p, peakTotal);
+      updateRow(tr, item.p, peakTotal, snap.SampleDurationMs);
     }
     alive.add(key);
     // 排序变化时顺序会整体重排；只在位置不对时才动 DOM
@@ -1174,10 +1166,10 @@ function renderDetail(snap, p) {
   if (p.StartTimeUnixMs > 0) {
     parts.push(`会话 ${fmtDuration(((snap.TimestampUnixMs || Date.now()) - p.StartTimeUnixMs) / 1000)}`);
   }
-  // 只报本秒的重传：RetransmitTotal 是会话累计、单调增长到进程结束，
-  // 直接显示会被读成「刚刚重传了这么多」。累计值仍在 tooltip 里给 wanting 的人看。
+  // 重传也按本帧时长换算；会话累计值仍在 tooltip 里，单位是字节。
+  const ms = snap.SampleDurationMs;
   if (p.RetransmitBytes > 0) {
-    parts.push(`重传 ${fmtBytes(p.RetransmitBytes)}/s`);
+    parts.push(`重传 ${fmtRate(bytesPerSecond(p.RetransmitBytes, ms))}`);
   }
   if (p.RetransmitTotal > 0) {
     els.inspPath.title = `${els.inspPath.title ? els.inspPath.title + '\n' : ''}会话累计重传 ${fmtBytes(p.RetransmitTotal)}`;
@@ -1202,8 +1194,9 @@ function renderDetail(snap, p) {
   // 每秒重建两次 innerHTML 只为换一个数字：解析器要把那段内联 SVG 重新走一遍，
   // 还会重建图形节点。改成「图标节点建一次、之后只写文本节点」——与表格速率列
   // setRateCell 同一条路（那边早就这么做了，这里一直漏着）。
-  setIconValue(els.inspLiveDown, 'caret-down', fmtRate(p.DownloadBytes || 0));
-  setIconValue(els.inspLiveUp, 'caret-up', fmtRate(p.UploadBytes || 0));
+  // 字节增量按本帧实际时长换算成速率（帧不保证是 1 秒）。
+  setIconValue(els.inspLiveDown, 'caret-down', fmtRate(bytesPerSecond(p.DownloadBytes || 0, ms)));
+  setIconValue(els.inspLiveUp, 'caret-up', fmtRate(bytesPerSecond(p.UploadBytes || 0, ms)));
   drawProcChart(p);
   render30Day(name);
 }
@@ -1279,26 +1272,15 @@ function setFieldsOffline() {
 function chartOpts(extra) {
   return Object.assign({
     window: WINDOW_SECS,
-    // 与悬浮读数同一套措辞（悬浮卡里写的是「37 秒前」），
-    // 原来是「-60s」——一屏里两种时间写法，而且负号在中文语境里像减法。
-    xLabels: [`${WINDOW_SECS} 秒前`, '现在'],
+    times: extra.axesOnly ? [] : samples.map((s) => s.t),
+    pausedAt,
     formatY: C.axisRate,
     tipSuffix: '/s',   // 悬停读数的单位后缀（y 轴走紧凑 formatY，读数走全精度）
   }, extra);
 }
 
-// 暂停时曲线尾巴转虚线，从暂停那一刻起（§2.8）。存暂停时刻的时间戳而非下标：
-// samples 是每秒左移的环形缓冲，定下标会随缓冲滑动而漂移，接缝越跑越偏。
-let pausedT = 0;
-
-// 暂停接缝在某条右对齐（末元素=「现在」）定长曲线上的下标。N = 最新采样时刻 − 暂停时刻
-// （秒），接缝下标 = len-1-N，随缓冲左移自动跟着走。未暂停 / 无采样时返回 -1（全实线）。
-function pauseSeam(len) {
-  if (pausedT <= 0 || !samples.length || len <= 0) return -1;
-  const tLast = samples[samples.length - 1].t;
-  const idx = len - 1 - Math.round(tLast - pausedT);
-  return Math.max(0, Math.min(len - 1, idx));
-}
+// 暂停虚线从第一帧暂停快照的时刻起，直到恢复。
+let pausedAt = null;
 
 function drawBandwidth() {
   if (!els.bandwidthChart) return;
@@ -1311,36 +1293,32 @@ function drawBandwidth() {
       { values: samples.map((s) => s.down), color: C.cssVar('--down'), label: '下载' },
       { values: samples.map((s) => s.up), color: C.cssVar('--up'), label: '上传' },
     ],
-    dashFrom: pauseSeam(samples.length),
   }));
 }
 
-// 选中行的 60 秒曲线。按应用聚合时把成员进程逐槽相加，
-// 不能只画首个进程 —— 那和表格里显示的合计对不上。
+// 每帧只累加同一时刻的成员进程；缺帧留空，不把旧速率挪到其它采样时刻。
 function seriesFor(p) {
   const keys = p.Members && p.Members.length ? p.Members : [histKey(p)];
-  const down = new Array(WINDOW_SECS).fill(0);
-  const up = new Array(WINDOW_SECS).fill(0);
-  let len = 0;
-  for (const k of keys) {
-    const h = procHist.get(k);
-    if (!h) continue;
-    len = Math.max(len, h.t.length);
-    // 各进程缓冲长度不同，一律右对齐后相加
-    const off = WINDOW_SECS - h.t.length;
-    for (let i = 0; i < h.t.length; i++) {
-      down[off + i] += h.down[i];
-      up[off + i] += h.up[i];
+  const down = [];
+  const up = [];
+  for (const sample of samples) {
+    let dn = null, ul = null;
+    for (const k of keys) {
+      const rates = sample.processes.get(k);
+      if (!rates) continue;
+      dn = (dn ?? 0) + rates[0];
+      ul = (ul ?? 0) + rates[1];
     }
+    down.push(dn);
+    up.push(ul);
   }
-  const start = WINDOW_SECS - len;
-  return { down: down.slice(start), up: up.slice(start) };
+  return { down, up };
 }
 
 function drawProcChart(p) {
   if (!els.inspLiveChart || els.inspLiveSec.hidden) return;
   const s = seriesFor(p);
-  if (!s.down.length) {
+  if (!s.down.some((v) => v !== null)) {
     C.line(els.inspLiveChart, chartOpts({ axesOnly: true }));
     return;
   }
@@ -1349,7 +1327,6 @@ function drawProcChart(p) {
       { values: s.down, color: C.cssVar('--down'), label: '下载' },
       { values: s.up, color: C.cssVar('--up'), label: '上传' },
     ],
-    dashFrom: pauseSeam(s.down.length),
   }));
 }
 
@@ -1413,12 +1390,9 @@ function onSnapshot(snap) {
   lastSnapshot = snap;
   mergeIcons(snap);
   rememberIcons(snap);
-  pushSamples(snap);
+  const t = pushSamples(snap);
   accumulateToday(snap);
-  // 暂停从当前这一帧起虚线，恢复后回到全实线（存时刻而非下标的原因见 pausedT 声明处）
-  pausedT = snap.Status === 'paused'
-    ? (pausedT > 0 ? pausedT : ((snap.TimestampUnixMs || Date.now()) / 1000))
-    : 0;
+  pausedAt = snap.Status === 'paused' ? Math.min(pausedAt ?? t, t) : null;
   if (window.NetPeekSettingsUI) window.NetPeekSettingsUI.updateService(snap);
   // 窗口隐藏到托盘后不做任何渲染：记账照跑（今日合计、采样缓冲），省掉每秒
   // 一轮的 DOM 更新和 canvas 重画。恢复可见时补一帧，不等下一秒。
@@ -1479,8 +1453,10 @@ async function bindWindowFrame() {
 
   $('winMin').addEventListener('click', () => win.minimize());
   $('winMax').addEventListener('click', () => win.toggleMaximize());
-  // 关闭是隐藏到托盘，不退进程：采集要继续，托盘菜单才是退出口
-  $('winClose').addEventListener('click', () => win.hide());
+  // 关闭是隐藏到托盘，不退进程：采集要继续，托盘菜单才是退出口。
+  // 走 close() 而不是 hide()：Rust 侧 CloseRequested 拦下来隐藏，并广播 win-visibility、
+  // 挂起 WebView（lib.rs notify_visibility）。直接 hide() 绕过了这两件事。
+  $('winClose').addEventListener('click', () => win.close());
 
   for (const edge of document.querySelectorAll('.resize-edge')) {
     edge.addEventListener('mousedown', (e) => {

@@ -10,12 +10,8 @@ namespace NetPeek.Collector.Sources;
 /// 启动时间用于构造进程身份键（PID + 启动时间），在 PID 被复用时识别出新进程。
 /// 带 TTL 缓存，避免每秒对每个 PID 做进程查询；解析失败（进程已退出或无权访问）时标记为不存活。
 ///
-/// 线程模型（2026-09-22 起）：<see cref="Get"/> 在快照线程调用；身份表的写入
-/// （<see cref="RecordStart"/> / <see cref="RecordStop"/>）由**独立的后台解析线程**执行。
-/// ETW 回调线程只通过 <see cref="EnqueueStart"/> / <see cref="EnqueueStop"/> 入队（廉价），
-/// 不再在派发线程上同步开句柄 —— 否则会话启动的 ProcessDCStart rundown 会有几百次
-/// OpenProcess 排在网络事件前面，挤占单一 ETW 派发线程导致 EventsLost。
-/// Start/Stop 走同一条有序队列、单线程顺序消费，保持 per-PID 事件顺序。
+/// ETW 采集端按生命周期持有独立身份；后台线程只解析并补全该实例的元数据，
+/// 不参与字节归集，也不能用迟到的解析结果覆盖复用同一 PID 的新实例。
 ///
 /// **为什么不再用 <c>Process.GetProcessById</c> + <c>MainModule.FileName</c>**（原实现，
 /// 是启动卡顿的主因：实测单 PID 11.2ms，首帧几十上百个 PID 就是好几秒的同步阻塞）：
@@ -108,14 +104,31 @@ public sealed class ProcessMetadataCache : IDisposable
 
     private sealed record IdentityEntry(string Name, string Path, long StartTimeUtcFileTime, long StoppedAtMs, long RecordedAtMs);
 
-    /// <summary>一条待解析的进程生命周期事件（入队自 ETW 回调，消费在后台解析线程）。</summary>
-    private readonly record struct ProcEvent(bool IsStart, uint Pid, string Image, DateTime EventTimeUtc);
+    // 只存进程实例的解析任务。Start/Stop 边界由 ETW 派发线程直接处理，不排在慢查询后面。
+    private readonly BlockingCollection<(uint Pid, EventIdentity Identity)> _procEvents = new();
+    private readonly Func<uint, ProcessMeta> _resolveStartedProcess;
 
-    /// <summary>
-    /// 进程事件队列：ETW 回调线程入队、单个后台解析线程消费。用 BlockingCollection 让消费者
-    /// 空队列时阻塞等待、有事件时立即取。有序（底层 ConcurrentQueue），保持 per-PID 事件顺序。
-    /// </summary>
-    private readonly BlockingCollection<ProcEvent> _procEvents = new(new ConcurrentQueue<ProcEvent>());
+    internal sealed class EventIdentity(string image, long eventFileTime, ulong processKey)
+    {
+        public string Image { get; } = NameFromImage(image);
+        public long EventFileTime { get; } = eventFileTime;
+        public ulong ProcessKey { get; } = processKey;
+        public volatile bool Stopped;
+
+        // 用引用一次发布完整元数据，不会看到撕裂的 ProcessMeta。
+        private sealed record Resolution(ProcessMeta Meta);
+        private volatile Resolution? _resolution;
+        public ProcessMeta? Resolved => _resolution?.Meta;
+
+        internal void Resolve(ProcessMeta candidate)
+        {
+            // worker 排到此项时 PID 可能已经复用。不能用另一个实例的路径或启动时间。
+            if (candidate.StartTimeUtcFileTime > 0 && candidate.StartTimeUtcFileTime <= EventFileTime)
+            {
+                _resolution = new Resolution(candidate);
+            }
+        }
+    }
     private readonly Thread _resolverThread;
     private bool _disposed;
 
@@ -126,12 +139,20 @@ public sealed class ProcessMetadataCache : IDisposable
     // 名字与启动时间同源是刻意的：必须来自**同一次**快照，否则会拼出一个
     // 「A 进程的名字 + B 进程的启动时间」的身份键（PID 复用窗口内）。原来的实现正是
     // 名字走快照、启动时间走句柄，两条路不一致时就会产生 start_ts=0 的孤儿行。
+    private readonly Func<Dictionary<uint, (string Name, long StartTimeUtcFileTime)>> _readSnapshot;
     private Dictionary<uint, (string Name, long StartTimeUtcFileTime)> _snapshot = new();
     private long _snapshotAtMs;
 
-    public ProcessMetadataCache(TimeSpan? ttl = null)
+    public ProcessMetadataCache(TimeSpan? ttl = null) : this(ttl, QueryStartedProcess)
+    {
+    }
+
+    internal ProcessMetadataCache(TimeSpan? ttl, Func<uint, ProcessMeta> resolveStartedProcess,
+        Func<Dictionary<uint, (string Name, long StartTimeUtcFileTime)>>? readSnapshot = null)
     {
         _ttlMs = (long)(ttl ?? TimeSpan.FromSeconds(5)).TotalMilliseconds;
+        _resolveStartedProcess = resolveStartedProcess;
+        _readSnapshot = readSnapshot ?? SystemProcessSnapshot.Read;
 
         // 后台解析线程：把 OpenProcess / GetProcessTimes 这些同步内核调用从 ETW 派发线程
         // 挪出来。稳态下队列基本为空，新 Start 在微秒~毫秒级被取走，进程通常还活着，
@@ -144,132 +165,82 @@ public sealed class ProcessMetadataCache : IDisposable
         _resolverThread.Start();
     }
 
-    /// <summary>ETW 回调线程入队一条 ProcessStart/DCStart 事件（廉价，不做任何内核调用）。</summary>
-    public void EnqueueStart(uint pid, string imageFileName, DateTime eventTimeUtc)
+    internal void EnqueueStart(uint pid, EventIdentity identity)
     {
         try
         {
-            _procEvents.Add(new ProcEvent(true, pid, imageFileName ?? string.Empty, eventTimeUtc));
+            _procEvents.Add((pid, identity));
         }
         catch (InvalidOperationException)
         {
-            // 已 CompleteAdding（关停中），丢弃即可。
+            // 关停中；该实例仍有事件时间和镜像名可用。
         }
     }
 
-    /// <summary>ETW 回调线程入队一条 ProcessStop 事件。</summary>
-    public void EnqueueStop(uint pid)
-    {
-        try
-        {
-            _procEvents.Add(new ProcEvent(false, pid, string.Empty, default));
-        }
-        catch (InvalidOperationException)
-        {
-            // 已 CompleteAdding（关停中），丢弃即可。
-        }
-    }
-
-    /// <summary>后台解析线程主循环：顺序消费队列，把身份写进 <see cref="_identities"/>。</summary>
     private void ResolveLoop()
     {
         try
         {
-            foreach (var ev in _procEvents.GetConsumingEnumerable())
+            foreach (var (pid, identity) in _procEvents.GetConsumingEnumerable())
             {
                 try
                 {
-                    if (ev.IsStart)
-                    {
-                        RecordStart(ev.Pid, ev.Image, ev.EventTimeUtc);
-                    }
-                    else
-                    {
-                        RecordStop(ev.Pid);
-                    }
+                    identity.Resolve(_resolveStartedProcess(pid));
                 }
                 catch
                 {
-                    // 单条事件解析失败（句柄异常、竞态）不拖垮 worker：缺一条身份
-                    // 只影响这一个进程，其余照常。
+                    // 单条查询失败不会阻断后续实例的解析。
                 }
             }
         }
-        catch (ObjectDisposedException)
-        {
-            // 关停竞态：集合已释放，正常退出。
-        }
         catch (InvalidOperationException)
         {
-            // 同上。
+            // 关停竞态。
         }
     }
 
-    /// <summary>
-    /// 把一条 ProcessStart / ProcessDCStart 的身份抓进 <see cref="_identities"/> 表。
-    /// 生产路径由后台解析线程经队列调用（见 <see cref="EnqueueStart"/>），单测直接同步调用。
-    /// 队列稳态基本为空、几乎立即消费，此刻进程通常还活着，句柄几乎必开成功 ——
-    /// 拿到权威启动时间（GetProcessTimes，与旧路径同源，历史键不会漂）与完整路径；
-    /// 万一句柄失败（那一瞬就退了 / 受保护进程），退回事件时间戳 + 事件里的镜像名。
-    /// PID 复用时后一次 RecordStart 覆盖前一条（新身份、新启动时间），EtwSnapshotSource
-    /// 侧的复用检测据此重置计数。
-    /// </summary>
+    /// <summary>同步记录身份的入口；ETW 派发使用独立的 EventIdentity。</summary>
     public void RecordStart(uint pid, string imageFileName, DateTime eventTimeUtc)
     {
-        // PID 0/4 是 Idle/System 伪进程，不产生网络事件，不必记。
         if (pid <= 4)
         {
             return;
         }
 
-        string name;
-        var path = string.Empty;
-        long startTime = 0;
-
-        var handle = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (handle != IntPtr.Zero)
-        {
-            try
-            {
-                startTime = QueryStartTime(handle);
-                path = QueryImagePath(handle);
-            }
-            finally
-            {
-                NativeMethods.CloseHandle(handle);
-            }
-        }
-
-        name = path.Length > 0 ? NameFromImage(path) : NameFromImage(imageFileName);
+        var candidate = QueryStartedProcess(pid);
+        var startTime = candidate.StartTimeUtcFileTime;
         if (startTime == 0)
         {
-            // 句柄没开出来。**先读全系统快照**（受保护但仍存活的进程能在这里拿到真实
-            // 启动时间，与旧路径、历史库同源，键不会漂）；快照里也没有——真·短命进程
-            // 已退出——才退回事件时间。
-            //
-            // 为什么优先快照而不是直接用事件时间：ProcessStart 的事件时间≈创建时刻（够用），
-            // 但 ProcessDCStart（会话启动时对已在跑进程的枚举）的事件时间是**会话启动时刻**，
-            // 不是进程创建时刻。受保护的长命进程若走 DCStart + 句柄失败，直接用事件时间
-            // 会拿到会话启动时间，与它在历史库里的真实启动时间对不上 → 那一行「近24小时」
-            // 变破折号、还会多冒一条幽灵行。
-            //
-            // 这里只**只读**当前已缓存的快照、不触发重建：RebuildSnapshot 是整体替换引用
-            // （非就地修改），并发读一个可能被替换的引用是安全的（读到的要么是完整旧表、
-            // 要么是完整新表）。刻意不在 ETW 回调线程上重建快照，避免把重活挪到热路径。
             var snapshot = _snapshot;
-            if (snapshot.TryGetValue(pid, out var snap) && snap.StartTimeUtcFileTime > 0)
-            {
-                startTime = snap.StartTimeUtcFileTime;
-            }
-            else
-            {
-                startTime = ToFileTimeUtc(eventTimeUtc);
-            }
+            startTime = snapshot.TryGetValue(pid, out var snap) && snap.StartTimeUtcFileTime > 0
+                ? snap.StartTimeUtcFileTime
+                : ToFileTimeUtc(eventTimeUtc);
         }
 
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        _identities[pid] = new IdentityEntry(name, path, startTime, 0, nowMs);
+        var name = candidate.Name.Length > 0 ? candidate.Name : NameFromImage(imageFileName);
+        _identities[pid] = new IdentityEntry(name, candidate.Path, startTime, 0, nowMs);
         SweepIdentities(nowMs);
+    }
+
+    private static ProcessMeta QueryStartedProcess(uint pid)
+    {
+        var handle = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero)
+        {
+            return new ProcessMeta("", "", 0, false);
+        }
+
+        try
+        {
+            var startTime = QueryStartTime(handle);
+            var path = QueryImagePath(handle);
+            return new ProcessMeta(NameFromImage(path), path, startTime, true);
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(handle);
+        }
     }
 
     /// <summary>
@@ -440,6 +411,8 @@ public sealed class ProcessMetadataCache : IDisposable
     /// <summary>从全系统进程快照取名字，快照过期时重建。</summary>
     private string NameOf(uint pid, long now)
     {
+        // 全系统快照不收录这些 PID，刷新也查不到。
+        if (pid <= 4) return string.Empty;
         EnsureSnapshot(now);
         return _snapshot.TryGetValue(pid, out var e) ? e.Name : "";
     }
@@ -450,6 +423,7 @@ public sealed class ProcessMetadataCache : IDisposable
     /// </summary>
     private long StartTimeFromSnapshot(uint pid, long now)
     {
+        if (pid <= 4) return 0;
         EnsureSnapshot(now);
         return _snapshot.TryGetValue(pid, out var e) ? e.StartTimeUtcFileTime : 0;
     }
@@ -473,7 +447,7 @@ public sealed class ProcessMetadataCache : IDisposable
     /// </summary>
     private void RebuildSnapshot(long now)
     {
-        var index = SystemProcessSnapshot.Read();
+        var index = _readSnapshot();
         if (index.Count == 0)
         {
             // 拿不到快照就沿用上一份（哪怕过期）：空手而归会让整帧的名字全丢。

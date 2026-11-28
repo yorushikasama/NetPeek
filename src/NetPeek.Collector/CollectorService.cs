@@ -44,7 +44,7 @@ public sealed class CollectorService : BackgroundService
                 _source.ResetIconStream();
                 _source.ResetRateBaseline();
                 await _pipeServer.ServeAsync(
-                    _source.GetSnapshot,
+                    CreateTimedProducer(_source, TimeProvider.System),
                     IpcConstants.SnapshotIntervalMs,
                     stoppingToken);
             }
@@ -64,5 +64,37 @@ public sealed class CollectorService : BackgroundService
         }
 
         _logger.LogInformation("NetPeek 采集服务停止");
+    }
+
+    internal static Func<TrafficSnapshot> CreateTimedProducer(ISnapshotSource source, TimeProvider clock) =>
+        CreateTimedProducer(() => (source.GetSnapshot(out var timestamp), timestamp), clock);
+
+    internal static Func<TrafficSnapshot> CreateTimedProducer(Func<TrafficSnapshot> produce, TimeProvider clock) =>
+        CreateTimedProducer(() => (produce(), null), clock);
+
+    private static Func<TrafficSnapshot> CreateTimedProducer(
+        Func<(TrafficSnapshot Snapshot, long? ActiveTimestamp)> produce, TimeProvider clock)
+    {
+        // 每个客户端独立计时；监听等待和断线间隔不属于任何采样周期。
+        long? previous = null;
+        return () =>
+        {
+            var started = clock.GetTimestamp();
+            var (snapshot, activeTimestamp) = produce();
+            snapshot.SampleDurationMs = IpcConstants.SnapshotIntervalMs;
+            if (snapshot.Status == "ok")
+            {
+                // 未结算流量的帧不推进基线。ETW 提供同一次取样的有效运行时间，
+                // 也能扣除完全发生在两帧之间的暂停；其他数据源沿用原来的帧间计时。
+                var current = activeTimestamp ?? started;
+                if (previous is long last)
+                {
+                    snapshot.SampleDurationMs = Math.Max(1, clock.GetElapsedTime(last, current).Ticks
+                        / TimeSpan.TicksPerMillisecond);
+                }
+                previous = current;
+            }
+            return snapshot;
+        };
     }
 }

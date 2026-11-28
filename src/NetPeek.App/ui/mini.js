@@ -172,6 +172,16 @@
   function setLevel(ratio) {
     const pct = Math.round(Math.max(0, Math.min(1, ratio)) * 100);
     els.orb.style.setProperty('--level', `${pct}%`);
+    syncWave(pct);
+  }
+
+  /// 液面什么时候不动：球空（没有流量 / 断线）、暂停。波浪是常驻动画，
+  /// 实测每秒约 14 ms 主线程 + 50 次重排，WebView2 透明窗还要每帧合成一次 ——
+  /// 小窗挂在桌面上一整天，绝大多数时间是空闲的，那些帧画的是一条沉在球底、
+  /// 被裁得几乎看不见的波。停用 animation-play-state 而不是摘掉动画：
+  /// 恢复时从停下的相位接着走，水面不会跳回起点。
+  function syncWave(pct) {
+    els.orb.classList.toggle('is-still', pct === 0 || els.orb.classList.contains('is-paused'));
   }
 
   // ---------- 形态切换 ----------
@@ -306,7 +316,7 @@
     return row;
   }
 
-  function updateListItem(row, a, peak) {
+  function updateListItem(row, a, peak, ms) {
     const r = row._refs;
     // 占比不占列宽：整行背景一条从左起的极淡渐变，和主界面进程表同一条（§2.5）。
     // 渐变写在 mini.css 的 .pitem 里，这里只写百分比 —— 颜色要跟着主题的下载色走。
@@ -331,8 +341,10 @@
       r.name.textContent = a.Name;
       r.name.title = a.Name;
     }
-    const d = splitRate(a.DownBytes);
-    const u = splitRate(a.UpBytes);
+    // 帧内字节按实际采样时长换算成速率：帧不保证是 1 秒（长帧、暂停后首帧）。
+    const { bytesPerSecond } = window.NetPeekCommon;
+    const d = splitRate(bytesPerSecond(a.DownBytes, ms));
+    const u = splitRate(bytesPerSecond(a.UpBytes, ms));
     const dt = `${d.v} ${d.u}`;
     const ut = `${u.v} ${u.u}`;
     if (r.downText.nodeValue !== dt) r.downText.nodeValue = dt;
@@ -358,6 +370,8 @@
     if (stale) stale.remove();
     // 占比按「下载+上传」总量，与上面的排序口径一致（§49）：只按下载算峰值/分子时，
     // 上传型应用（云同步、做种）会排在前面却是空条 —— 排序与占比条对不上。
+    // 同帧应用共享时长，排序和占比无须换算；显示时才转成字节/秒。
+    const ms = snap.SampleDurationMs;
     const peak = apps.reduce((m, a) => Math.max(m, a.DownBytes + a.UpBytes), 0);
     // 行节点按应用名复用，不每秒重建整棵子树。
     // 旧实现每帧用 innerHTML 重拼每一行：`<img src="data:...">` 随节点一起被替换，
@@ -370,7 +384,7 @@
         row = buildListItem(a);
         listRows.set(a.Name, row);
       }
-      updateListItem(row, a, peak);
+      updateListItem(row, a, peak, ms);
       // 顺序变化只在位置不对时动 DOM（与主界面进程表同一条规矩）
       if (els.list.children[i] !== row) els.list.insertBefore(row, els.list.children[i] || null);
     }
@@ -428,8 +442,10 @@
     // 暂停时采集服务停了累计，速率会掉到 0；照着画会让球上瞬间变成 0 ——
     // 那读起来像「断网了」而不是「我按了暂停」。所以画面停在最后一帧。
     if (!paused) {
-      const down = snap.TotalDownloadBytes || 0;
-      const up = snap.TotalUploadBytes || 0;
+      const { bytesPerSecond } = window.NetPeekCommon;
+      const ms = snap.SampleDurationMs;
+      const down = bytesPerSecond(snap.TotalDownloadBytes, ms);
+      const up = bytesPerSecond(snap.TotalUploadBytes, ms);
       last = { down, up, level: levelOf(down) };
       paintNumbers();
       paintList(snap);
@@ -540,13 +556,17 @@
     }
   }
 
+  let liveThemeReceived = false;
+
   async function initTokens() {
     const T = window.NetPeekTheme;
     try {
-      if (!T) return;
+      if (!T || liveThemeReceived) return;
       const boot = await T.initTheme();
+      if (liveThemeReceived) return;
       const skin = T.resolveSkin(boot.state); // 内置 / image / 自定义皮肤统一从这走
       const bg = await resolveBg(skin.background || '', boot.state);
+      if (liveThemeReceived) return;
       const light = T.isLightSkin(skin.tokens);
       // 贴膜模式的首帧口径（与 theme-ui.js backdropPayload 的 wrap 分支逐项对齐）：
       // 漆浓度取贴膜浓度（clamp 到贴膜滑杆的值域）、无纱无补偿无透镜、地板 0
@@ -664,7 +684,15 @@
   placeDefault();
 
   setLevel(0);
-  initTokens();
+
+  // 先订阅实时主题，再读盘；如果读盘期间收到了广播，就不再应用旧配置。
+  function onThemeChanged(e) {
+    if (!e.payload?.tokens) return;
+    liveThemeReceived = true;
+    applyTokens(e.payload);
+    document.documentElement.classList.add('theme-ready');
+  }
+  listen('theme-changed', onThemeChanged).then(initTokens, initTokens);
 
   // 图标增量必须在 render 之前入缓存：这一帧的行要靠它才画得出图标。
   // 缓存更新不受可见性影响 —— 隐藏期间照收，恢复时 repaintMini 补画的那帧才有图。
@@ -686,10 +714,11 @@
   listen('win-visibility', (e) => {
     if (e.payload.label !== 'mini') return;
     winHidden = !e.payload.visible;
+    // 收进托盘时液面也停：隐藏宿主窗口的 WebView2 不保证暂停 CSS 动画（同 document.hidden
+    // 不可靠的原因）。重新显示时 repaintMini → render → setLevel 按当前水位决定要不要再动
+    if (winHidden) els.orb.classList.add('is-still');
     repaintMini();
   });
-  // 主界面换主题时广播过来，小窗跟着改（§2.9「小窗跟随主题令牌」）
-  listen('theme-changed', (e) => applyTokens(e.payload));
   // 托盘「打开迷你窗」之后：窗口刚显示，尺寸对齐一次（见 realignShape）
   listen('mini-shown', () => realignShape());
   listen('pipe-status', (e) => {

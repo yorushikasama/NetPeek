@@ -72,13 +72,36 @@
     }
   }
 
-  async function save() {
+  // 同一页面发出的保存按事件顺序执行；旧请求不能比新请求更晚落盘。
+  let saveQueue = Promise.resolve();
+  let autostartRevision = 0;
+
+  async function readAutostart(revision) {
     try {
-      await invoke('save_settings', { json: JSON.stringify(state) });
-      flashSaved();
-    } catch {
-      localStorage.setItem(LS_KEY, JSON.stringify(state));
-    }
+      const actual = await invoke('get_autostart');
+      if (revision === autostartRevision) {
+        state.autostart = actual;
+        els.autostart.checked = actual;
+      }
+    } catch { /* 保持当前勾选态 */ }
+  }
+
+  function save(autostart, revision) {
+    const { rateUnit, retentionDays, recordUnattributed, downAlertMb, upAlertMb } = state;
+    const patch = { rateUnit, retentionDays, recordUnattributed, downAlertMb, upAlertMb };
+    if (autostart !== undefined) patch.autostart = autostart;
+    saveQueue = saveQueue.then(async () => {
+      try {
+        await invoke('save_settings', { json: JSON.stringify(patch) });
+        flashSaved();
+      } catch {
+        try {
+          localStorage.setItem(LS_KEY, JSON.stringify({ ...patch, autostart: autostart ?? state.autostart }));
+        } catch { /* 缓存不可用也不能阻塞后续保存 */ }
+      }
+      if (revision !== undefined) await readAutostart(revision);
+    });
+    return saveQueue;
   }
 
   // 保存回执：设置全是防抖自动写盘、没有「保存」按钮，用户改完唯一的问题就是
@@ -93,12 +116,10 @@
     saveHintTimer = setTimeout(() => el.classList.remove('is-show'), 2000);
   }
 
-  // 写盘防抖：save_settings 每次都要重写 settings.json，并按 autostart 起一次 reg 子进程。
-  // 拖动保留期数字框、连续改几项时，每一下都落盘纯属浪费——尾部防抖 400ms，
-  // 中间值不丢，只是晚一点写。autostart 不走这条路（见 bind 里的注释）。
+  // 普通设置尾部防抖 400ms。自启不等待防抖，它的写入和回读一起排队。
   const debouncedSave = (window.NetPeekCommon && window.NetPeekCommon.debounce)
-    ? window.NetPeekCommon.debounce(save, 400)
-    : { schedule: save, flush: save, pending: false };
+    ? window.NetPeekCommon.debounce(() => save(), 400)
+    : { schedule: () => save(), flush: () => save(), pending: false };
 
   // 复用 common.js 的 fmtBytes（同为 SI 档位，且带 999 上限钳制）：本地版少了钳制，
   // 999_999_999 字节会打出 "1000.0 MB"——数字跨出了自己的单位，读起来像计算错误。
@@ -183,16 +204,9 @@
       notify();
     });
 
-    // autostart 刻意不走防抖：注册表才是真实生效点，写完必须立刻回读确认，
-    // 否则防抖窗口内回读到的还是旧状态，勾选框会自己弹回去。
-    els.autostart.addEventListener('change', async () => {
+    els.autostart.addEventListener('change', () => {
       state.autostart = els.autostart.checked;
-      await save();
-      try {
-        // 后续保存也必须沿用实际值，不能只纠正复选框。
-        state.autostart = await invoke('get_autostart');
-        els.autostart.checked = state.autostart;
-      } catch { /* 保持勾选态 */ }
+      void save(state.autostart, ++autostartRevision);
     });
 
     els.recordUnattributed.addEventListener('change', () => {
@@ -273,31 +287,9 @@
       }
     });
 
-    // 换国家库：选文件 → 校验 → 落设置 → 立即生效，全在 Rust 侧一次完成；
-    // 前端只负责把结果反映出来。取消选择时后端返回空串。
-    els.geoDbPick.addEventListener('click', async () => {
-      els.geoDbPick.disabled = true;
-      try {
-        await invoke('pick_country_db');
-        await refreshGeoDb();
-      } catch (e) {
-        els.geoDbInfo.textContent = `换库失败：${e}`;
-        els.geoDbInfo.className = 'note is-error';
-      } finally {
-        els.geoDbPick.disabled = false;
-      }
-    });
-
-    els.geoDbReset.addEventListener('click', async () => {
-      els.geoDbReset.disabled = true;
-      try {
-        await invoke('set_country_db', { path: '' });
-        await refreshGeoDb();
-      } catch (e) {
-        els.geoDbInfo.textContent = `切回内置库失败：${e}`;
-        els.geoDbInfo.className = 'note is-error';
-      }
-    });
+    // 换库和复位共用忙碌状态，文件选择框未结束时不能并发复位。
+    els.geoDbPick.addEventListener('click', () => changeGeoDb('pick_country_db', {}, '换库失败'));
+    els.geoDbReset.addEventListener('click', () => changeGeoDb('set_country_db', { path: '' }, '切回内置库失败'));
   }
 
   // 国家库状态文案（纯函数，便于单测）。内嵌库「发版即冻结」，所以要把
@@ -333,17 +325,45 @@
     };
   }
 
+  let geoDbBusy = false;
+  let geoDbCanReset = false;
+  let geoDbRead = 0;
+
+  function updateGeoButtons() {
+    els.geoDbPick.disabled = geoDbBusy;
+    els.geoDbReset.disabled = geoDbBusy || !geoDbCanReset;
+  }
+
+  async function changeGeoDb(cmd, args, failure) {
+    if (geoDbBusy) return;
+    geoDbBusy = true;
+    updateGeoButtons();
+    try {
+      await invoke(cmd, args);
+      await refreshGeoDb();
+    } catch (e) {
+      els.geoDbInfo.textContent = `${failure}：${e}`;
+      els.geoDbInfo.className = 'note is-error';
+    } finally {
+      geoDbBusy = false;
+      updateGeoButtons();
+    }
+  }
+
   async function refreshGeoDb() {
+    const read = ++geoDbRead;
     let view;
     try {
       view = geoDbLabel(JSON.parse(await invoke('country_db_info')));
     } catch {
       view = { text: '国家库状态不可用', className: 'note is-warn', title: '', canReset: false };
     }
+    if (read !== geoDbRead) return;
     els.geoDbInfo.textContent = view.text;
     els.geoDbInfo.className = view.className;
     els.geoDbInfo.title = view.title;
-    els.geoDbReset.disabled = !view.canReset;
+    geoDbCanReset = view.canReset;
+    updateGeoButtons();
   }
 
   // 服务状态：由 main.js 每次快照转发，避免重复监听管道。
@@ -391,13 +411,11 @@
     async init() {
       await load();
       fillControls();
+      const revision = autostartRevision;
       bind();
       notify();
-      // 注册表是开机自启的真实状态，settings.json 可能过时
-      try {
-        state.autostart = await invoke('get_autostart');
-        els.autostart.checked = state.autostart;
-      } catch { /* 保持文件值 */ }
+      // 注册表是开机自启的真实状态，settings.json 可能过时。
+      await readAutostart(revision);
       try {
         // \ 后插零宽空格：换行断在目录分隔符上，不会把 com.netpeek.app 劈成两截
         const dir = await invoke('data_dir_path');

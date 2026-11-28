@@ -11,7 +11,9 @@
         <WindowChrome CaptionHeight="0" ResizeBorderThickness="0" GlassFrameThickness="0" CornerRadius="0"/>
     </WindowChrome.WindowChrome>
 
-    <Grid>
+    <!-- 根 Grid 自带底色：离屏截图（shot-all 参数）只渲染 Content，不带 Window.Background，
+         不垫底的话右栏会截成白底，和真机效果对不上 -->
+    <Grid Background="{StaticResource BgBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="40"/>
             <RowDefinition/>
@@ -68,14 +70,14 @@
             </Border>
 
             <Grid Grid.Column="1" Margin="36,0,36,0">
-                <!-- 页 1：欢迎 / 选项 -->
+                <!-- 页 1：欢迎 / 选项。检测到已安装时文案切成「更新」，目录预填为原安装位置 -->
                 <Grid x:Name="WelcomePage">
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock Text="准备安装" FontSize="20" FontWeight="Medium"
+                        <TextBlock x:Name="WelcomeTitle" Text="准备安装" FontSize="20" FontWeight="Medium"
                                    Foreground="{StaticResource TextBrush}"/>
-                        <TextBlock FontSize="13" Foreground="{StaticResource Text2Brush}" TextWrapping="Wrap"
-                                   Margin="0,10,0,0" LineHeight="21"
-                                   Text="将安装 NetPeek 主程序，并把采集服务（NetPeek.Collector）注册为 Windows 服务随系统自启。安装过程需要管理员权限；如已安装旧版本（含 MSI 版），将自动迁移。"/>
+                        <TextBlock x:Name="WelcomeNote" FontSize="13" Foreground="{StaticResource Text2Brush}"
+                                   TextWrapping="Wrap" Margin="0,10,0,0" LineHeight="21"
+                                   Text="将安装 NetPeek 主程序，并把采集服务（NetPeek.Collector）注册为 Windows 服务随系统自启。如已安装旧版本（含 MSI 版），将自动迁移。"/>
 
                         <TextBlock Text="安装位置" FontSize="13" Foreground="{StaticResource TextBrush}"
                                    Margin="0,26,0,8"/>
@@ -84,51 +86,74 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <Border Background="{StaticResource Panel2Brush}" CornerRadius="8"
-                                    BorderBrush="{StaticResource LineBrush}" BorderThickness="1" Padding="10,7">
+                            <Border Style="{StaticResource FieldBorder}">
                                 <TextBox x:Name="DirBox" Background="Transparent"
                                          Foreground="{StaticResource TextBrush}"
                                          BorderThickness="0" FontSize="13" VerticalContentAlignment="Center"
-                                         CaretBrush="{StaticResource AccentBrush}"/>
+                                         CaretBrush="{StaticResource AccentBrush}"
+                                         SelectionBrush="{StaticResource Text3Brush}"/>
                             </Border>
                             <Button Grid.Column="1" Content="浏览…" Margin="10,0,0,0"
                                     Style="{StaticResource BtnGhost}" Click="OnBrowseClick"/>
                         </Grid>
-                        <TextBlock x:Name="DirError" FontSize="12" Foreground="{StaticResource ErrBrush}"
-                                   Margin="0,8,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
+                        <!-- 同一行位置：平时是磁盘空间提示（text-3），校验失败时换成错误（error） -->
+                        <TextBlock x:Name="DirHint" FontSize="12" Foreground="{StaticResource Text3Brush}"
+                                   Margin="0,8,0,0" TextWrapping="Wrap" MinHeight="16"/>
 
-                        <CheckBox x:Name="DesktopShortcutBox" Content="创建桌面快捷方式" FontSize="13"
-                                  Foreground="{StaticResource TextBrush}" IsChecked="True" Margin="0,22,0,0"
-                                  Cursor="Hand"/>
+                        <CheckBox x:Name="DesktopShortcutBox" Content="创建桌面快捷方式"
+                                  Style="{StaticResource Check}" IsChecked="True" Margin="0,18,0,0"/>
 
                         <Button x:Name="InstallBtn" Content="开始安装" Style="{StaticResource BtnPrimary}"
                                 HorizontalAlignment="Left" Margin="0,28,0,0" Click="OnInstallClick"/>
                     </StackPanel>
                 </Grid>
-
-                <!-- 页 2：安装中 -->
+                <!-- 页 2：安装中 / 安装失败（失败不弹系统框，原地展开失败面板，可重试） -->
                 <Grid x:Name="ProgressPage" Visibility="Collapsed">
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock x:Name="ProgressTitle" Text="正在安装…" FontSize="20" FontWeight="Medium"
-                                   Foreground="{StaticResource TextBrush}"/>
-                        <ProgressBar x:Name="Bar" Height="4" Minimum="0" Maximum="100" Margin="0,22,0,0"
-                                     Foreground="{StaticResource AccentBrush}"
-                                     Background="{StaticResource Panel2Brush}" BorderThickness="0"/>
-                        <StackPanel x:Name="StepList" Margin="0,22,0,0"/>
+                        <Grid>
+                            <TextBlock x:Name="ProgressTitle" Text="正在安装…" FontSize="20" FontWeight="Medium"
+                                       Foreground="{StaticResource TextBrush}"/>
+                            <TextBlock x:Name="ProgressCount" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                       FontSize="12" Foreground="{StaticResource Text3Brush}" Margin="0,0,0,3"/>
+                        </Grid>
+                        <ProgressBar x:Name="Bar" Style="{StaticResource Bar}" Margin="0,18,0,0"/>
+                        <StackPanel x:Name="StepList" Margin="0,14,0,0"/>
+
+                        <Border x:Name="FailPanel" Visibility="Collapsed" Margin="0,18,0,0" Padding="14,12"
+                                CornerRadius="8" Background="{StaticResource PanelBrush}"
+                                BorderBrush="{StaticResource LineBrush}" BorderThickness="1">
+                            <StackPanel>
+                                <TextBlock x:Name="FailReason" FontSize="13" TextWrapping="Wrap" LineHeight="20"
+                                           Foreground="{StaticResource TextBrush}"/>
+                                <TextBlock x:Name="FailDetail" FontSize="12" TextWrapping="Wrap" LineHeight="18"
+                                           Foreground="{StaticResource Text3Brush}" Margin="0,6,0,0"/>
+                                <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                    <Button Content="重试" Style="{StaticResource BtnPrimary}" Click="OnRetryClick"/>
+                                    <Button Content="更换位置" Style="{StaticResource BtnGhost}" Margin="8,0,0,0"
+                                            Click="OnBackClick"/>
+                                    <Button Content="查看日志" Style="{StaticResource BtnGhost}" Margin="4,0,0,0"
+                                            Click="OnOpenLogClick"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </Grid>
 
                 <!-- 页 3：完成 -->
                 <Grid x:Name="DonePage" Visibility="Collapsed">
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock Text="安装完成" FontSize="20" FontWeight="Medium"
-                                   Foreground="{StaticResource TextBrush}"/>
+                        <Border Width="36" Height="36" CornerRadius="18" HorizontalAlignment="Left"
+                                Background="{StaticResource PanelHiBrush}">
+                            <Path Data="M11,18.5 L16,23 L25,13.5" Stroke="{StaticResource OkBrush}" StrokeThickness="2.2"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                        </Border>
+                        <TextBlock x:Name="DoneTitle" Text="安装完成" FontSize="20" FontWeight="Medium"
+                                   Foreground="{StaticResource TextBrush}" Margin="0,16,0,0"/>
                         <TextBlock x:Name="DoneNote" FontSize="13" Foreground="{StaticResource Text2Brush}"
                                    TextWrapping="Wrap" Margin="0,10,0,0" LineHeight="21"
                                    Text="采集服务已随系统启动，打开主界面即可看到各应用的实时流量。"/>
-                        <CheckBox x:Name="RunNowBox" Content="立即运行 NetPeek" FontSize="13"
-                                  Foreground="{StaticResource TextBrush}" IsChecked="True" Margin="0,24,0,0"
-                                  Cursor="Hand"/>
+                        <CheckBox x:Name="RunNowBox" Content="立即运行 NetPeek" Style="{StaticResource Check}"
+                                  IsChecked="True" Margin="0,24,0,0"/>
                         <Button Content="完成" Style="{StaticResource BtnPrimary}" HorizontalAlignment="Left"
                                 Margin="0,26,0,0" Click="OnFinishClick"/>
                     </StackPanel>

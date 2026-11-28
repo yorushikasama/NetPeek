@@ -1,6 +1,6 @@
 using System.Collections;
 using System.Reflection;
-using System.Runtime.CompilerServices;
+using System.Net;
 using Microsoft.Extensions.Logging.Abstractions;
 using NetPeek.Collector.Sources;
 using NetPeek.Shared.Protocol;
@@ -122,6 +122,290 @@ public class EtwSnapshotBaselineTests
         Assert.Equal(500L, GetField<long>(counter, "LastRetransmitTotal")); // 基线已拉平
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Unattributed_rebuilds_after_pause_and_resume_even_without_a_paused_snapshot(bool sampleWhilePaused)
+    {
+        using var metadata = new ProcessMetadataCache();
+        using var icons = new ProcessIconCache();
+        InterfaceCounters.Sample counters = new(100, 200, 1);
+        using var source = new EtwSnapshotSource(NullLogger<EtwSnapshotSource>.Instance, metadata, icons,
+            () => counters, () => []);
+        Assert.False(source.GetSnapshot().UnattributedKnown);
+
+        source.Pause();
+        if (sampleWhilePaused)
+        {
+            counters = new(150, 260, 1);
+            Assert.False(source.GetSnapshot().UnattributedKnown);
+            counters = new(170, 290, 1);
+            var paused = source.GetSnapshot();
+            Assert.True(paused.UnattributedKnown);
+            Assert.Equal(0UL, paused.UnattributedDownloadBytes);
+        }
+        source.Resume();
+        counters = new(300, 500, 1);
+        Assert.False(source.GetSnapshot().UnattributedKnown);
+
+        source.Resume(); // A no-op does not invalidate the next interval.
+        counters = new(310, 520, 1);
+        var frame = source.GetSnapshot();
+        Assert.True(frame.UnattributedKnown);
+        Assert.Equal(10UL, frame.UnattributedDownloadBytes);
+        Assert.Equal(20UL, frame.UnattributedUploadBytes);
+    }
+
+    [Fact]
+    public void Pause_and_resume_during_the_interface_read_invalidates_the_in_flight_baseline()
+    {
+        using var metadata = new ProcessMetadataCache();
+        using var icons = new ProcessIconCache();
+        EtwSnapshotSource? self = null;
+        var sample = 0;
+        using var source = new EtwSnapshotSource(NullLogger<EtwSnapshotSource>.Instance, metadata, icons, () =>
+        {
+            if (++sample == 2)
+            {
+                self!.TogglePause();
+                self.TogglePause();
+            }
+            return new InterfaceCounters.Sample(sample * 10, sample * 20, 1);
+        }, () => []);
+        self = source;
+
+        Assert.False(source.GetSnapshot().UnattributedKnown); // Initial baseline
+        Assert.False(source.GetSnapshot().UnattributedKnown); // Transition during read
+        Assert.False(source.GetSnapshot().UnattributedKnown); // New baseline
+        var frame = source.GetSnapshot();
+        Assert.True(frame.UnattributedKnown);
+        Assert.Equal(10UL, frame.UnattributedDownloadBytes);
+        Assert.Equal(20UL, frame.UnattributedUploadBytes);
+    }
+
+    [Fact]
+    public void Lifecycle_boundaries_keep_first_bytes_of_reused_pid_without_waiting_for_resolution()
+    {
+        using var resolverEntered = new ManualResetEventSlim();
+        using var releaseResolver = new ManualResetEventSlim();
+        using var metadata = new ProcessMetadataCache(null, _ =>
+        {
+            resolverEntered.Set();
+            releaseResolver.Wait(TimeSpan.FromSeconds(10));
+            return default;
+        });
+        using var icons = new ProcessIconCache();
+        using var source = new EtwSnapshotSource(NullLogger<EtwSnapshotSource>.Instance, metadata, icons,
+            () => null, () => []);
+        source.GetSnapshot();
+
+        const uint pid = 123456;
+        var oldTime = DateTime.UtcNow.AddSeconds(-3);
+        var newTime = oldTime.AddSeconds(2);
+        var oldPeer = IPAddress.Parse("192.0.2.1");
+        var newPeer = IPAddress.Parse("192.0.2.2");
+        try
+        {
+            source.ApplyProcessStart(pid, "old.exe", oldTime, 1);
+            Assert.True(resolverEntered.Wait(TimeSpan.FromSeconds(5)));
+            source.Add((int)pid, 200, false, oldPeer, 443);
+            source.AddRetransmit((int)pid, 40, oldPeer);
+            Assert.Equal(200UL, OnlyProcess(source.GetSnapshot()).DownloadTotal);
+            source.ApplyProcessStop(pid, oldTime.AddSeconds(1), 1);
+
+            source.ApplyProcessStart(pid, "new.exe", newTime, 2);
+            source.ApplyProcessStart(pid, "new.exe", newTime, 2, rundown: true);
+            source.ApplyProcessStop(pid, newTime.AddTicks(1), 1); // Stale stop with a different key.
+            source.Add((int)pid, 7, false, newPeer, 8443);
+            source.Add((int)pid, 11, true, newPeer, 8443);
+            source.AddRetransmit((int)pid, 3, newPeer);
+            source.ApplyProcessStop(pid, newTime.AddTicks(2), 2);
+            source.Add((int)pid, 100, false, oldPeer, 443); // No new Start: cannot identify these bytes.
+
+            var row = OnlyProcess(source.GetSnapshot());
+            Assert.Equal("new", row.Name);
+            Assert.Equal(new DateTimeOffset(newTime).ToUnixTimeMilliseconds(), row.StartTimeUnixMs);
+            Assert.Equal(7UL, row.DownloadBytes);
+            Assert.Equal(7UL, row.DownloadTotal);
+            Assert.Equal(11UL, row.UploadBytes);
+            Assert.Equal(11UL, row.UploadTotal);
+            Assert.Equal(3UL, row.RetransmitBytes);
+            Assert.Equal(3UL, row.RetransmitTotal);
+            Assert.Equal(newPeer.ToString(), row.TopRemoteIp);
+            Assert.Equal(8443, row.TopRemotePort);
+            Assert.Equal(0UL, OnlyProcess(source.GetSnapshot()).DownloadBytes);
+        }
+        finally
+        {
+            releaseResolver.Set();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Reuse_releases_only_the_old_tail_and_matches_delayed_events_by_time(bool liveTableAhead)
+    {
+        using var metadata = new ProcessMetadataCache(null, _ => default);
+        using var icons = new ProcessIconCache();
+        const uint pid = 123456;
+        var oldTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var stopTime = oldTime.AddSeconds(2);
+        var newTime = oldTime.AddSeconds(3);
+        var oldPeer = IPAddress.Parse("192.0.2.1");
+        var newPeer = IPAddress.Parse("192.0.2.2");
+        var live = new Dictionary<uint, (string Name, long StartTimeUtcFileTime)> { [pid] = ("old", oldTime.ToFileTimeUtc()) };
+        using var source = new EtwSnapshotSource(NullLogger<EtwSnapshotSource>.Instance, metadata, icons,
+            () => null, () => live);
+        source.GetSnapshot();
+        source.ApplyProcessStart(pid, "old.exe", oldTime, 1);
+        source.Add((int)pid, 100, false, oldPeer, 443, oldTime);
+        Assert.Equal(100UL, OnlyProcess(source.GetSnapshot()).DownloadBytes);
+        source.Add((int)pid, 10, false, oldPeer, 443, oldTime.AddSeconds(1));
+        source.Add((int)pid, 7, true, oldPeer, 443, oldTime.AddSeconds(1));
+        source.AddRetransmit((int)pid, 3, oldPeer, oldTime.AddSeconds(1));
+        source.ApplyProcessStop(pid, stopTime, 1);
+        live[pid] = ("new", newTime.ToFileTimeUtc());
+        if (!liveTableAhead)
+        {
+            source.ApplyProcessStart(pid, "new.exe", newTime, 2);
+        }
+        source.Add((int)pid, 5, false, oldPeer, 443, stopTime); // After the callback, on the old boundary.
+        source.Add((int)pid, 500, false, oldPeer, 443, stopTime.AddTicks(1)); // Gap: neither instance.
+        source.Add((int)pid, 600, false, oldPeer, 443, oldTime.AddTicks(-1)); // No earlier identity.
+
+        var frame = source.GetSnapshot();
+        var oldRow = OnlyProcess(frame);
+        Assert.Equal("old", oldRow.Name);
+        Assert.Equal(new DateTimeOffset(oldTime).ToUnixTimeMilliseconds(), oldRow.StartTimeUnixMs);
+        Assert.Equal(15UL, oldRow.DownloadBytes);
+        Assert.Equal(115UL, oldRow.DownloadTotal);
+        Assert.Equal(7UL, oldRow.UploadBytes);
+        Assert.Equal(3UL, oldRow.RetransmitBytes);
+        Assert.Equal(15UL, frame.TotalDownloadBytes);
+        Assert.Equal(7UL, frame.TotalUploadBytes);
+        Assert.Empty(source.GetSnapshot().Processes); // Settled retirement is not an idle row.
+
+        source.AddRetransmit((int)pid, 4, oldPeer, stopTime.AddTicks(-1));
+        source.Add((int)pid, 12, true, newPeer, 8443, newTime);
+        if (liveTableAhead)
+        {
+            source.ApplyProcessStart(pid, "new.exe", newTime.AddMilliseconds(1), 2); // Start notification trails kernel creation.
+        }
+        frame = source.GetSnapshot();
+        Assert.Equal(2, frame.Processes.Count);
+        oldRow = Assert.Single(frame.Processes, p => p.Name == "old");
+        Assert.Equal(0UL, oldRow.DownloadBytes + oldRow.UploadBytes);
+        Assert.Equal(4UL, oldRow.RetransmitBytes);
+        Assert.Equal(7UL, oldRow.RetransmitTotal);
+        var newRow = Assert.Single(frame.Processes, p => p.Name == "new");
+        Assert.Equal(new DateTimeOffset(newTime).ToUnixTimeMilliseconds(), newRow.StartTimeUnixMs);
+        Assert.Equal(0UL, newRow.DownloadTotal + newRow.RetransmitTotal);
+        Assert.Equal(12UL, newRow.UploadBytes);
+        Assert.Equal(newPeer.ToString(), newRow.TopRemoteIp);
+        Assert.Equal(0UL, OnlyProcess(source.GetSnapshot()).UploadBytes);
+    }
+
+    [Fact]
+    public void Start_during_live_table_read_does_not_settle_the_same_old_counter_twice()
+    {
+        using var metadata = new ProcessMetadataCache(null, _ => default);
+        using var icons = new ProcessIconCache();
+        const uint pid = 123456;
+        var oldTime = DateTime.UtcNow.AddSeconds(-5);
+        var newTime = oldTime.AddSeconds(3);
+        var peer = IPAddress.Parse("192.0.2.1");
+        Action? duringRead = null;
+        using var source = new EtwSnapshotSource(NullLogger<EtwSnapshotSource>.Instance, metadata, icons,
+            () => null, () =>
+            {
+                duringRead?.Invoke();
+                return new() { [pid] = ("new", newTime.ToFileTimeUtc()) };
+            });
+        source.GetSnapshot();
+        source.ApplyProcessStart(pid, "old.exe", oldTime, 1);
+        source.Add((int)pid, 11, false, peer, 443, oldTime);
+        duringRead = () =>
+        {
+            source.ApplyProcessStart(pid, "new.exe", newTime, 2);
+            source.Add((int)pid, 7, false, peer, 443, oldTime.AddSeconds(1));
+            source.Add((int)pid, 5, false, peer, 443, newTime);
+            duringRead = null;
+        };
+
+        Assert.Equal(11UL, OnlyProcess(source.GetSnapshot()).DownloadBytes);
+        var frame = source.GetSnapshot();
+        Assert.Equal(12UL, frame.TotalDownloadBytes);
+        Assert.Equal(7UL, Assert.Single(frame.Processes, p => p.Name == "old").DownloadBytes);
+        Assert.Equal(5UL, OnlyProcess(source.GetSnapshot()).DownloadTotal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Paused_frames_defer_retired_tail_but_connection_baseline_drops_it(bool reconnect)
+    {
+        using var metadata = new ProcessMetadataCache(null, _ => default);
+        using var icons = new ProcessIconCache();
+        using var source = new EtwSnapshotSource(NullLogger<EtwSnapshotSource>.Instance, metadata, icons,
+            () => null, () => []);
+        const uint pid = 123456;
+        var start = DateTime.UtcNow;
+        var peer = IPAddress.Parse("192.0.2.1");
+        source.GetSnapshot();
+        source.ApplyProcessStart(pid, "old.exe", start, 1);
+        source.Add((int)pid, 20, false, peer, 443, start);
+        source.ApplyProcessStart(pid, "new.exe", start.AddSeconds(1), 2);
+        if (reconnect)
+        {
+            source.ResetRateBaseline();
+        }
+        source.Pause();
+        Assert.Empty(source.GetSnapshot().Processes);
+        source.Resume();
+        Assert.Equal(reconnect ? 0UL : 20UL, source.GetSnapshot().TotalDownloadBytes);
+        Assert.Empty(source.GetSnapshot().Processes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Missing_start_does_not_attach_mixed_bytes_to_either_instance(bool receiveStop)
+    {
+        using var metadata = new ProcessMetadataCache(null, _ => default);
+        using var icons = new ProcessIconCache();
+        const uint pid = 123456;
+        var oldTime = DateTime.UtcNow.AddSeconds(-4);
+        var newTime = oldTime.AddSeconds(3);
+        var live = new Dictionary<uint, (string Name, long StartTimeUtcFileTime)>
+        {
+            [pid] = ("old", oldTime.ToFileTimeUtc()),
+        };
+        using var source = new EtwSnapshotSource(NullLogger<EtwSnapshotSource>.Instance, metadata, icons,
+            () => null, () => live);
+        source.GetSnapshot();
+        var peer = IPAddress.Parse("192.0.2.2");
+        source.ApplyProcessStart(pid, "old.exe", oldTime, 1);
+        source.Add((int)pid, 200, false, peer, 443);
+        Assert.Equal("old", OnlyProcess(source.GetSnapshot()).Name);
+        if (receiveStop)
+        {
+            source.ApplyProcessStop(pid, oldTime.AddSeconds(1), 1);
+        }
+
+        live[pid] = ("new", newTime.ToFileTimeUtc()); // The new Start was lost.
+        source.Add((int)pid, 60, false, peer, 443);
+        source.AddRetransmit((int)pid, 8, peer);
+        Assert.Empty(source.GetSnapshot().Processes);
+
+        source.Add((int)pid, 4, false, peer, 443);
+        var row = OnlyProcess(source.GetSnapshot());
+        Assert.Equal("new", row.Name);
+        Assert.Equal(4UL, row.DownloadBytes);
+        Assert.Equal(4UL, row.DownloadTotal);
+        Assert.Equal(0UL, row.RetransmitTotal);
+    }
+
     private static ProcessTraffic OnlyProcess(TrafficSnapshot snap)
     {
         Assert.Single(snap.Processes);
@@ -131,23 +415,13 @@ public class EtwSnapshotBaselineTests
     private static EtwSnapshotSource CreateSource(
         ProcessMetadataCache metadata, ProcessIconCache icons, out object counter)
     {
-        // 构造函数会启动 ETW 和维护定时器，必须绕过；只补齐快照、暂停及释放所用的字段。
-        var source = (EtwSnapshotSource)RuntimeHelpers.GetUninitializedObject(typeof(EtwSnapshotSource));
-        SetField(source, "_logger", NullLogger<EtwSnapshotSource>.Instance);
-        SetField(source, "_metadata", metadata);
-        SetField(source, "_icons", icons);
-        SetField(source, "_iconPathsSent", new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-        SetField(source, "_pauseGate", new object());
-        SetField(source, "_sessionGate", new object());
-        SetField(source, "_retryTimerGate", new object());
-        SetField(source, "_state", Enum.Parse(Field(source, "_state").FieldType, "Running"));
+        var source = new EtwSnapshotSource(NullLogger<EtwSnapshotSource>.Instance, metadata, icons,
+            () => new InterfaceCounters.Sample(0, 0, 0), () => []);
+        SetField(source, "_sessionBaselinePending", false);
 
         var counterType = typeof(EtwSnapshotSource).GetNestedType("ProcessCounter", BindingFlags.NonPublic)!;
         counter = Activator.CreateInstance(counterType, nonPublic: true)!;
-        var counters = (IDictionary)Activator.CreateInstance(Field(source, "_counters").FieldType)!;
-        // 不存在的 PID：元数据无路径，不提取图标，也不会因真实进程退出或 PID 复用改变计数。
-        counters.Add(uint.MaxValue, counter);
-        SetField(source, "_counters", counters);
+        ((IDictionary)Field(source, "_counters").GetValue(source)!).Add(uint.MaxValue, counter);
         return source;
     }
 

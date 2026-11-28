@@ -54,13 +54,10 @@ function histRows(n) {
   return rows;
 }
 
-// 小时桶（history_range，bucket=3600）的假数据。ts 必须是**桶起点**且与本地整点
-// 对齐 —— 真后端就是这么给的（history.rs 的 query_range_buckets），前端拿 ts
-// 转本地时刻串去对骨架。这里少对齐一格，柱图上就是整片错位而不是少一根。
-function hourRows(startSec, endSec) {
+// 模拟真实后端：用界面传入的实际小时边界，不假定每小时都是 3600 秒。
+function hourRows(hourStarts) {
   const rows = [];
-  const first = Math.floor(startSec / 3600) * 3600;
-  for (let t = first; t < endSec; t += 3600) {
+  for (const t of hourStarts || []) {
     const hour = new Date(t * 1000).getHours();
     HIST_NAMES.slice(0, 4).forEach((name, i) => {
       const wave = 1 + Math.abs(Math.sin(hour / 3 + i));
@@ -77,7 +74,8 @@ window.__TAURI__ = {
         case 'history_daily': return JSON.stringify(histRows(Math.min(Number(args && args.days) || 30, 400)));
         case 'history_process_totals': return JSON.stringify(day24Rows());
         case 'history_range_days': return JSON.stringify(histRows(30));
-        case 'history_range': return JSON.stringify(hourRows(Number(args && args.start) || 0, Number(args && args.end) || 0));
+        case 'history_range': return JSON.stringify(hourRows(args?.hourStarts));
+        case 'reveal_main_at_startup': return true;
         case 'history_stats': return JSON.stringify({
           rows: 41870,
           bytes: 6.4 * 1024 * 1024,
@@ -574,17 +572,22 @@ for (const vp of VIEWPORTS) {
         await page.waitForTimeout(500);
         await shoot(page, path.join(outDir, `${vp.tag}-settings-${sec}.png`));
       }
-      // 皮肤卡在「皮肤」分区，而它专属的那一大块（壁纸 / 显示方式 / 四根滑杆 /
-      // 取色）拆到了「背景」分区 —— 选中皮肤之后要换一屏才拍得到那块。
+      // 背景分区是主入口（2026-11-14 交互反转）：壁纸块常显；无壁纸时点「跟随
+      // 背景图」卡不再选出一套空配色，而是直接跳到背景分区。预览按新流程走：
+      // 点卡（验跳转）→ 选内置壁纸（皮肤自动切跟随、调参块就地出现）→ 各拍一张。
       await page.click('.snav button[data-sec="appearance"]');
-      await page.click('.skin-card[data-skin="image"]');
+      await page.waitForTimeout(300);
+      await shoot(page, path.join(outDir, `${vp.tag}-settings-appearance-empty.png`));
+      await page.click('.skin-card[data-skin="image"]'); // 无壁纸 → 自动跳到背景分区
       await page.waitForTimeout(600);
-      await shoot(page, path.join(outDir, `${vp.tag}-settings-appearance-image.png`));
-      await page.click('.snav button[data-sec="background"]');
-      await page.waitForTimeout(500);
+      await shoot(page, path.join(outDir, `${vp.tag}-settings-background-jump.png`));
+      await page.click('.wall-card'); // 选内置壁纸 → 皮肤自动跟随，调参块就地出现
+      await page.waitForTimeout(1000);
       await shoot(page, path.join(outDir, `${vp.tag}-settings-background-image.png`));
       await page.click('.snav button[data-sec="appearance"]');
-      await page.click('.skin-card[data-skin="plain"]');
+      await page.waitForTimeout(500);
+      await shoot(page, path.join(outDir, `${vp.tag}-settings-appearance-image.png`));
+      await page.click('.skin-card[data-skin="plain"]'); // 恢复；壁纸配置保留、不铺图
       await page.waitForTimeout(400);
     } else {
       await shoot(page, path.join(outDir, `${vp.tag}-${screen}.png`));

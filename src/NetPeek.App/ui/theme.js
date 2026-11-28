@@ -1701,47 +1701,95 @@ function configStorage() {
   };
 }
 
-// ---------- AI 取色（跟随背景图皮肤的高级项）：OpenAI 兼容多模态接口 ----------
+// ---------- AI 取色（跟随背景图皮肤的高级项）：多协议多模态接口 ----------
+//
+// 协议与供应商预设照 cc-switch 的模型来：一份配置 = 协议（apiFormat）+ 接口地址 +
+// Key + 模型；预设只负责把前两样填对。URL 拼接、鉴权头、请求体、响应解析都在
+// Rust 侧 ai.rs（避开 webview 的 CORS，Key 也不进前端网络请求），这里只管提示词
+// 和令牌契约。
+
+// 协议 id 与 ai.rs 的 Protocol 枚举（serde snake_case）一一对应
+const AI_PROTOCOLS = [
+  { id: 'openai_chat', label: 'OpenAI Chat Completions', hint: 'https://api.openai.com/v1' },
+  { id: 'openai_responses', label: 'OpenAI Responses', hint: 'https://api.openai.com/v1' },
+  { id: 'anthropic', label: 'Anthropic Messages', hint: 'https://api.anthropic.com' },
+  { id: 'gemini_native', label: 'Gemini generateContent', hint: 'https://generativelanguage.googleapis.com' },
+];
+
+// 供应商预设：只写协议与地址（取自 cc-switch 预设与各家文档）。**不写死模型名**——
+// 各家模型几个月一换代，写死的默认值很快过期；界面上用「获取列表」拉账号实际可用的。
+// 取色要看图，挑模型时得选支持图片输入（视觉 / VL / 多模态）的那款。
+const AI_PRESETS = [
+  { id: 'custom', label: '自定义', protocol: null, endpoint: '' },
+  { id: 'openai', label: 'OpenAI', protocol: 'openai_responses', endpoint: 'https://api.openai.com/v1' },
+  { id: 'anthropic', label: 'Anthropic Claude', protocol: 'anthropic', endpoint: 'https://api.anthropic.com' },
+  { id: 'gemini', label: 'Google Gemini', protocol: 'gemini_native', endpoint: 'https://generativelanguage.googleapis.com' },
+  { id: 'zhipu', label: '智谱 GLM', protocol: 'openai_chat', endpoint: 'https://open.bigmodel.cn/api/paas/v4' },
+  { id: 'kimi', label: 'Kimi（月之暗面）', protocol: 'openai_chat', endpoint: 'https://api.moonshot.cn/v1' },
+  { id: 'dashscope', label: '阿里云百炼', protocol: 'openai_chat', endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+  { id: 'siliconflow', label: '硅基流动', protocol: 'openai_chat', endpoint: 'https://api.siliconflow.cn/v1' },
+  { id: 'openrouter', label: 'OpenRouter', protocol: 'openai_chat', endpoint: 'https://openrouter.ai/api/v1' },
+  { id: 'ollama', label: 'Ollama（本地）', protocol: 'openai_chat', endpoint: 'http://localhost:11434/v1', local: true },
+  { id: 'lmstudio', label: 'LM Studio（本地）', protocol: 'openai_chat', endpoint: 'http://localhost:1234/v1', local: true },
+];
+
+function defaultAiProvider() {
+  return { preset: 'custom', protocol: 'openai_chat', endpoint: '', fullUrl: false, authHeader: 'auto', apiKey: '', model: '' };
+}
+
+// 老配置只有 endpoint/apiKey/model：按地址认回预设，界面上就能显示「智谱 GLM」而不是「自定义」。
+// 老实现只会发 /chat/completions，所以迁移过来的协议一律是 openai_chat。
+function guessAiPreset(endpoint) {
+  const norm = (u) => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+  const hit = AI_PRESETS.find((p) => p.endpoint && p.protocol === 'openai_chat' && norm(p.endpoint) === norm(endpoint));
+  return hit ? hit.id : 'custom';
+}
+
+// 只把 ai.rs 认识的字段发过去（state 里还有 preset 这类纯界面字段）
+function aiProviderPayload(provider) {
+  const p = provider || {};
+  return {
+    protocol: p.protocol || 'openai_chat',
+    endpoint: String(p.endpoint || '').trim(),
+    fullUrl: !!p.fullUrl,
+    apiKey: String(p.apiKey || '').trim(),
+    model: String(p.model || '').trim(),
+    authHeader: p.authHeader || 'auto',
+  };
+}
+
+function aiInvoke(cmd, args) {
+  if (!(typeof window !== 'undefined' && window.__TAURI__ && window.__TAURI__.core)) {
+    return Promise.reject(new Error('AI 取色只能在桌面版中使用'));
+  }
+  return window.__TAURI__.core.invoke(cmd, args);
+}
+
+const aiTest = (provider) => aiInvoke('ai_test', { provider: aiProviderPayload(provider) });
+const aiModels = (provider) => aiInvoke('ai_models', { provider: aiProviderPayload(provider) });
+const aiResolveUrl = (provider) => aiInvoke('ai_resolve_url', { provider: aiProviderPayload(provider) });
 
 // 提示词直接要新 9 个核心键（进 expandTokens 派生完整 17 键），不再要旧 10 键
 // 再迁移：模型按「表面色低彩度、文字对 panel ≥4.5:1、三个彩色互不同族」这些
 // 本地取色同款约束出牌，产出与标准管线同构。旧格式（border/muted）仍接受 ——
 // 老配置过的自定义端点可能还吐旧键，归一链路留着。
 async function aiGenerate(provider, imgDataUrl) {
-  // 校验提供方配置与授权（授权在 UI 层把关）
-  if (!provider || !provider.endpoint || !provider.apiKey || !provider.model) {
-    throw new Error('未配置 AI 提供方（endpoint / API key / model）');
+  const payload = aiProviderPayload(provider);
+  if (!payload.endpoint || !payload.model) {
+    throw new Error('请先填写接口地址与模型');
   }
-  const url = provider.endpoint.replace(/\/$/, '');
-  // AI 端点由用户自配，卡住的连接会让「AI 生成中…」永久转圈且无从取消：加 60s 超时中止。
-  const controller = new AbortController();
-  const abortTimer = setTimeout(() => controller.abort(), 60_000);
-  const res = await fetch(`${url}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${provider.apiKey}` },
-    body: JSON.stringify({
-      model: provider.model,
-      temperature: 0.2,
-      response_format: { type: 'json_object' },
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'text', text: '根据这张壁纸生成一套 UI 主题令牌，输出 JSON（不要代码块）：'
-            + '{"bg":"#hex","panel":"#hex","text":"#hex","down":"#hex","up":"#hex","ok":"#hex","warn":"#hex","error":"#hex","accent":"#hex","panelOpacity":0.9,"blur":12}。'
-            + '要求：bg 与 panel 是低彩度表面色，深浅方向必须与壁纸整体明暗一致（暗壁纸输出深色表面、亮壁纸输出浅色表面，不要把暗壁纸抬成浅色），panel 比 bg 明度高约一档；'
-            + 'text 相对 panel 的对比度 ≥4.5:1，色温与壁纸一致；'
-            + 'accent 是交互强调色，down/up 分别是下载/上传数据色，ok/warn/error 是语义色 —— 三组颜色色相彼此错开至少 30°；'
-            + 'panelOpacity 取 0.3–1（面板身后那块背景由内置透镜局部归一化，压低也读得清），blur 取 0–60。' },
-          { type: 'image_url', image_url: { url: imgDataUrl } },
-        ],
-      }],
-    }),
-    signal: controller.signal,
-  }).finally(() => clearTimeout(abortTimer));
-  if (!res.ok) throw new Error(`AI 请求失败 HTTP ${res.status}`);
-  const data = await res.json();
-  const content = data.choices?.[0]?.message?.content || '';
-  const m = content.match(/\{[\s\S]*\}/);
+  // 超时、HTTP 错误翻译、400 降级重试都在 ai.rs 里做
+  const content = await aiInvoke('ai_complete', {
+    provider: payload,
+    image: imgDataUrl,
+    prompt: '根据这张壁纸生成一套 UI 主题令牌，输出 JSON（不要代码块）：'
+      + '{"bg":"#hex","panel":"#hex","text":"#hex","down":"#hex","up":"#hex","ok":"#hex","warn":"#hex","error":"#hex","accent":"#hex","panelOpacity":0.9,"blur":12}。'
+      + '要求：bg 与 panel 是低彩度表面色，深浅方向必须与壁纸整体明暗一致（暗壁纸输出深色表面、亮壁纸输出浅色表面，不要把暗壁纸抬成浅色），panel 比 bg 明度高约一档；'
+      + 'text 相对 panel 的对比度 ≥4.5:1，色温与壁纸一致；'
+      + 'accent 是交互强调色，down/up 分别是下载/上传数据色，ok/warn/error 是语义色 —— 三组颜色色相彼此错开至少 30°；'
+      + 'panelOpacity 取 0.3–1（面板身后那块背景由内置透镜局部归一化，压低也读得清），blur 取 0–60。',
+  });
+  const m = String(content || '').match(/\{[\s\S]*\}/);
   if (!m) throw new Error('AI 未返回 JSON');
   const parsed = JSON.parse(m[0]);
   const CORE = ['bg', 'panel', 'text', 'down', 'up', 'ok', 'warn', 'error', 'accent'];
@@ -1771,7 +1819,8 @@ async function aiGenerate(provider, imgDataUrl) {
 function defaultState() {
   return {
     skin: 'plain',        // 内置 id | 'image' | themes 里的自定义皮肤名
-    backgroundImage: '',  // 仅 image 皮肤使用（已落盘路径）
+    backgroundImage: '',  // 已落盘壁纸路径。跨皮肤保留（皮肤只决定配色跟谁走）；
+                          // 仅「跟随背景图」皮肤把它铺出来
     panelOpacity: 0.45,   // image 皮肤：面板不透明度（滑杆 0.30–1）。透镜把面板身后
                           // 那块背景归一成柔色之后，0.45 就已经「底图看得见 + 字读得清」
     bgBlur: 0,            // image 皮肤：背景模糊半径 px
@@ -1788,7 +1837,9 @@ function defaultState() {
     themes: {},           // 已另存的自定义皮肤 { name: { name, tokens } }
     followSystem: false,  // 开启后，朴素 / 浅色皮肤跟随系统深浅自动切换（resolveSkin 出口映射）
     uiOpacity: 1,         // 全局界面不透明度 0.5–1：底色/底图/能量球变透，文字不淡
-    ai: { provider: { endpoint: '', apiKey: '', model: 'gpt-4o-mini' }, consented: false },
+    // provider 是当前生效的那份；profiles 按预设 id 记住各家填过的地址/Key/模型，
+    // 在预设之间来回切不会把另一家的 Key 冲掉（cc-switch 的多供应商，收成一个下拉）
+    ai: { provider: defaultAiProvider(), profiles: {}, consented: false },
   };
 }
 
@@ -1900,25 +1951,29 @@ function migrateState(state) {
     state.wrapOpacity = clamp(Number(state.wrapOpacity) || 0.62, 0.4, 0.9);
     // 深浅偏好：非法值回落自动（按主色亮度分边）
     if (state.imageMode !== 'dark' && state.imageMode !== 'light') state.imageMode = 'auto';
-    if (state.imageDraft && state.imageDraft.tokens) {
-      const fixed = convertLegacyTokens(state.imageDraft.tokens);
-      // 色板（强调色点选的候选清单）是可选附件，迁移时原样保留
-      const pal = Array.isArray(state.imageDraft.palette)
-        ? state.imageDraft.palette.filter((c) => c && /^#[0-9a-f]{6}$/i.test(c.hex || ''))
-        : undefined;
-      state.imageDraft = fixed
-        ? {
-          tokens: state.imageDraft.rev === DERIVE_REV ? fixed : refreshDerivedTokens(fixed),
-          source: state.imageDraft.source || 'standard',
-          rev: DERIVE_REV,
-          ...(pal ? { palette: pal } : {}),
-        }
-        : null;
-    } else {
-      state.imageDraft = null;
-    }
+  }
+
+  // 壁纸配置不随皮肤清空（皮肤 = 配色跟谁走，壁纸 = 给它什么图，两件事解耦）：
+  // 旧版在非跟随皮肤下把 backgroundImage/imageDraft 一并抹掉，用户设了壁纸再切回
+  // 朴素试试，重启后壁纸就无声丢了。现在配置闲置保留 —— resolveSkin 对非跟随皮肤
+  // 返回 background:''，不铺图、不影响显示，切回「跟随背景图」时原样恢复。
+  // 草稿无论当前皮肤都按现行规则归一（旧 token 迁移 + 过期派生重算），
+  // 不然切回去上屏的是一套旧规则算出来的过期颜色。
+  if (state.imageDraft && state.imageDraft.tokens) {
+    const fixed = convertLegacyTokens(state.imageDraft.tokens);
+    // 色板（强调色点选的候选清单）是可选附件，迁移时原样保留
+    const pal = Array.isArray(state.imageDraft.palette)
+      ? state.imageDraft.palette.filter((c) => c && /^#[0-9a-f]{6}$/i.test(c.hex || ''))
+      : undefined;
+    state.imageDraft = fixed
+      ? {
+        tokens: state.imageDraft.rev === DERIVE_REV ? fixed : refreshDerivedTokens(fixed),
+        source: state.imageDraft.source || 'standard',
+        rev: DERIVE_REV,
+        ...(pal ? { palette: pal } : {}),
+      }
+      : null;
   } else {
-    state.backgroundImage = '';
     state.imageDraft = null;
   }
 
@@ -1942,8 +1997,16 @@ function migrateState(state) {
     state.skin = 'plain';
   }
 
-  if (!state.ai) state.ai = { provider: { endpoint: '', apiKey: '', model: 'gpt-4o-mini' }, consented: false };
-  if (!state.ai.provider) state.ai.provider = { endpoint: '', apiKey: '', model: 'gpt-4o-mini' };
+  if (!state.ai) state.ai = { provider: defaultAiProvider(), profiles: {}, consented: false };
+  if (!state.ai.provider) state.ai.provider = defaultAiProvider();
+  // 多协议之前的老配置只有 endpoint/apiKey/model，而且只会发 OpenAI Chat：补齐新字段
+  const prov = state.ai.provider;
+  if (!AI_PROTOCOLS.some((x) => x.id === prov.protocol)) prov.protocol = 'openai_chat';
+  if (!AI_PRESETS.some((x) => x.id === prov.preset)) prov.preset = guessAiPreset(prov.endpoint);
+  if (typeof prov.fullUrl !== 'boolean') prov.fullUrl = false;
+  if (!['auto', 'x_api_key', 'bearer'].includes(prov.authHeader)) prov.authHeader = 'auto';
+  for (const k of ['endpoint', 'apiKey', 'model']) if (typeof prov[k] !== 'string') prov[k] = '';
+  if (!state.ai.profiles || typeof state.ai.profiles !== 'object') state.ai.profiles = {};
   return state;
 }
 
@@ -2038,6 +2101,12 @@ window.NetPeekTheme = {
   systemPrefersDark,
   applyUiOpacity,
   aiGenerate,
+  aiTest,
+  aiModels,
+  aiResolveUrl,
+  AI_PROTOCOLS,
+  AI_PRESETS,
+  defaultAiProvider,
   configStorage,
   initTheme,
 };

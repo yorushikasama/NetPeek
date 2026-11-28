@@ -24,7 +24,7 @@ public partial class App : Application
         bool silent = Has(args, "--silent") || Has(args, "/S");
         bool preview = Has(args, "--preview");
 
-        // --shot-all：离屏渲染三页直接落 PNG（不出窗口、零打扰），UI 验收专用。
+        // --shot-all：离屏渲染各页直接落 PNG（不出窗口、零打扰），UI 验收专用。
         if (Has(args, "--shot-all"))
         {
             ShotAll();
@@ -114,15 +114,12 @@ public partial class App : Application
                 MessageBox.Show("NetPeek 已卸载，数据已清除。", "卸载完成",
                     MessageBoxButton.OK, MessageBoxImage.Information);
             }
-            // 日志是排障用的临时面：卸载成功即清；失败留着给用户看。
-            SetupLog.TryClean();
-            // 自删：卸载器就是 $INSTDIR 里的文件，得等本进程退出后由 cmd 延迟删除；
-            // 传安装目录做守卫——不是从安装目录跑的绝不递归删目录
-            UninstallFlow.SelfDelete(result.InstallDir);
+            // 需要手动处理的残留保留在日志中，便于静默卸载排障。
+            if (result.Warning is null) SetupLog.TryClean();
         }
         else
         {
-            MessageBox.Show("卸载未完全成功：\n" + result.Error + "\n\n部分文件可能在重启后自动清理。" +
+            MessageBox.Show("卸载未完全成功：\n" + result.Error + "\n\n请解决上述问题后，从原卸载入口重试。" +
                             "\n\n日志：" + SetupLog.FilePath,
                 "卸载 NetPeek", MessageBoxButton.OK, MessageBoxImage.Error);
         }
@@ -132,7 +129,7 @@ public partial class App : Application
     private static bool Has(string[] args, string value) =>
         args.Any(a => string.Equals(a, value, StringComparison.OrdinalIgnoreCase));
 
-    /// 离屏渲染三页（欢迎/进度/完成）到 PNG。窗口开在屏幕外 (-4000,-4000)、
+    /// 离屏渲染四个画面（欢迎/进度/失败/完成）到 PNG。窗口开在屏幕外 (-4000,-4000)、
     /// 不激活、不进任务栏 —— 走真实布局管线（纯离屏 Measure/Arrange 渲染出来
     /// 是空白），用户侧完全无感。沙箱里的确定性 UI 验收通道。
     private static void ShotAll()
@@ -157,6 +154,10 @@ public partial class App : Application
         win.UpdateLayout();
         FlushRender();
         Shot(win, Path.Combine(dir, "shot_progress.png"));
+        win.EnterFailShot();
+        win.UpdateLayout();
+        FlushRender();
+        Shot(win, Path.Combine(dir, "shot_fail.png"));
         win.EnterDoneShot();
         win.UpdateLayout();
         FlushRender();

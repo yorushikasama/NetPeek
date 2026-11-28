@@ -1,56 +1,89 @@
 using System.Diagnostics;
 using System.IO;
-using System.Threading;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using Microsoft.Win32; // OpenFolderDialog
+using ShapePath = System.Windows.Shapes.Path; // System.IO.Path 同名，图形一律用别名
 
 namespace NetPeek.Installer;
 
 public partial class MainWindow : Window
 {
+    private enum Phase { Welcome, Running, Failed, Done }
+    private enum StepState { Pending, Running, Done, Failed }
+
+    private sealed class StepRow(Border glyph, TextBlock title, TextBlock detail)
+    {
+        public Border Glyph { get; } = glyph;
+        public TextBlock Title { get; } = title;
+        public TextBlock Detail { get; } = detail;
+        public RotateTransform? Spin { get; set; }
+    }
+
     private readonly bool _preview;
     private readonly bool _autoRun;
+    private readonly string? _registeredDir;
+    /// 动词随场景变：全新「安装」、版本不同「更新」、同版本「重新安装」。标题/按钮/失败文案共用。
+    private readonly string _verb = "安装";
     private InstallFlow? _flow;
-    /// 安装中止信号。取消只能到步骤边界（sc/msiexec 等子进程无法从外部安全中断），
-    /// 但「确认退出后不再启动下一步」已经能把半装状态从「随机多走几步」收到
-    /// 「最多停在当前一步」；失败弹框也据此跳过 —— 窗口都关了再弹只是抛异常。
-    private CancellationTokenSource? _cts;
+    private Phase _phase = Phase.Welcome;
+    private readonly List<StepRow> _rows = new();
 
     public MainWindow(bool preview = false, bool autoRun = false)
     {
         InitializeComponent();
         _preview = preview;
         _autoRun = autoRun;
-        BrandVersion.Text = "版本 " + InstallFlow.VersionText() + (preview ? "（预览模式）" : "");
+        var version = InstallFlow.VersionText();
+        BrandVersion.Text = "版本 " + version + (preview ? "（预览模式）" : "");
         DirBox.Text = Defs.DefaultInstallDir;
         if (preview)
         {
             // 预览模式：照常走三页，只是步骤动作换成假推进（见 RunSteps 的 preview 分支）
             Title += "（预览）";
         }
-        if (autoRun)
+        else if (InstallFlow.FindExisting() is { } existing)
+        {
+            // 已装过：默认装回原位置（换目录会让旧目录的主程序成孤儿），文案说清楚数据去留
+            _verb = existing.Version == version ? "重新安装" : "更新";
+            _registeredDir = existing.Dir;
+            DirBox.Text = existing.Dir;
+            WelcomeTitle.Text = _verb == "更新" ? "更新 NetPeek" : "重新安装 NetPeek";
+            WelcomeNote.Text = (_verb == "更新"
+                                   ? $"检测到已安装 {existing.Version}，将更新到 {version}。"
+                                   : $"检测到已安装同版本 {version}，将替换程序文件并重新启动采集服务。")
+                               + "历史记录与设置会保留。";
+            InstallBtn.Content = "开始" + _verb;
+        }
+        DirBox.TextChanged += (_, _) => RefreshDirHint();
+        RefreshDirHint();
+
+        SourceInitialized += (_, _) => ApplyWindowCorners();
+        if (preview && autoRun)
         {
             // 截屏验收用：启动即自动进进度页慢速推进，无需人点按钮
-            Loaded += (_, _) =>
-            {
-                _cts = new CancellationTokenSource();
-                _flow = new InstallFlow(Defs.DefaultInstallDir, desktopShortcut: true);
-                SwitchTo(ProgressPage);
-                var steps = _flow.BuildSteps();
-                BuildStepList(steps);
-                RunSteps(steps, Defs.DefaultInstallDir);
-            };
+            Loaded += (_, _) => TryStartRun(DirBox.Text);
         }
         // App 是 OnExplicitShutdown：窗口关了进程不会自己退（正常完成/中途取消都走
         // Close）。不显式收场就留下一个**持互斥锁**的僵尸进程 —— 下一次安装/卸载
         // 会被「已在运行」永久挡住（二次复审 P0）。
+        Closing += (_, e) =>
+        {
+            if (_preview || _phase != Phase.Running) return;
+            e.Cancel = true;
+            MessageBox.Show(this, "请等待" + _verb + "或回退结束后再关闭窗口。",
+                "NetPeek 安装程序", MessageBoxButton.OK, MessageBoxImage.Information);
+        };
         Closed += (_, _) => Application.Current.Shutdown();
         MouseLeftButtonDown += (_, ev) =>
         {
-            if (ev.Source is Button) return;
+            if (ev.Source is ButtonBase or TextBox) return;
             try { DragMove(); } catch { /* 拖动中还原等场景忽略 */ }
         };
     }
@@ -66,61 +99,241 @@ public partial class MainWindow : Window
     private void OnMinimizeClick(object sender, RoutedEventArgs e) =>
         WindowState = WindowState.Minimized;
 
-    private void OnCloseClick(object sender, RoutedEventArgs e)
+    private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
+
+    /// WindowStyle=None 的窗口在 Win11 上是直角无描边，贴在浅色桌面上边缘发虚。
+    /// 让 DWM 画系统圆角 + 1px line 色描边（与主窗口 chrome 同色）。Win10 不认这两个属性，
+    /// 调用返回失败码，忽略即可——维持直角。
+    private void ApplyWindowCorners()
     {
-        // 安装中途关闭 = 中止：步骤不原子（旧服务已删、文件写了一半），
-        // 提示一句再放走；非安装中直接关。
-        if (ProgressPage.Visibility == Visibility.Visible && ProgressTitle.Text != "安装失败")
-        {
-            var ok = MessageBox.Show(this, "安装尚未完成，确定退出吗？\n\n退出后旧版本可能已被移除，建议重新运行安装程序完成安装。",
-                "NetPeek 安装程序", MessageBoxButton.YesNo, MessageBoxImage.Warning,
-                MessageBoxResult.No) != MessageBoxResult.No;
-            if (!ok) return;
-            _cts?.Cancel(); // 确认退出：RunSteps 跑完当前一步后不再启动后续步骤
-        }
-        Close();
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == 0) return;
+        int round = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, ref round, sizeof(int));
+        int border = 0x003E3632; // COLORREF 0x00BBGGRR = #32363E（tokens: line）
+        DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, ref border, sizeof(int));
     }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    // ---------- 欢迎页 ----------
 
     private void OnBrowseClick(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFolderDialog
         {
             Title = "选择安装位置",
-            InitialDirectory = DirBox.Text,
+            InitialDirectory = Directory.Exists(DirBox.Text) ? DirBox.Text : null,
         };
-        if (dialog.ShowDialog(this) == true)
+        if (dialog.ShowDialog(this) != true) return;
+        DirBox.Text = ResolveBrowseDir(dialog.FolderName, _registeredDir);
+    }
+
+    private static string ResolveBrowseDir(string picked, string? registeredDir)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(picked));
+        // 选回已登记的目录时保留原位置，即使目录不叫 NetPeek。
+        if (string.Equals(full, registeredDir, StringComparison.OrdinalIgnoreCase)) return registeredDir!;
+        // 新位置仍把所选父目录（包括盘根）当作 NetPeek 子目录的上一级。
+        return string.Equals(Path.GetFileName(full), "NetPeek", StringComparison.OrdinalIgnoreCase)
+            ? full
+            : Path.Combine(full, "NetPeek");
+    }
+
+    /// 目录下方的提示行：平时显示所需/可用空间，校验失败时由 ShowDirError 换成红字。
+    private void RefreshDirHint()
+    {
+        DirHint.Foreground = (Brush)FindResource("Text3Brush");
+        try
         {
-            DirBox.Text = dialog.FolderName;
-            DirError.Visibility = Visibility.Collapsed;
+            var dir = InstallFlow.ValidateDir(DirBox.Text.Trim());
+            var volume = InstallVolume.Query(dir);
+            InstallVolume.CheckInstallPath(dir);
+            var need = InstallFlow.RequiredSpace(dir);
+            DirHint.Text = $"所需空间约 {InstallFlow.FormatSize(need)}，{volume.Root.TrimEnd('\\')} 可用 {InstallFlow.FormatSize(volume.AvailableBytes)}";
+        }
+        catch
+        {
+            DirHint.Text = ""; // 输入到一半的路径（空串、只有盘符…）不提示，点安装时再统一校验
         }
     }
 
-    private void OnInstallClick(object sender, RoutedEventArgs e)
+    private void ShowDirError(string message)
+    {
+        DirHint.Foreground = (Brush)FindResource("ErrBrush");
+        DirHint.Text = message;
+    }
+
+    private void OnInstallClick(object sender, RoutedEventArgs e) => TryStartRun(DirBox.Text);
+
+    private void TryStartRun(string path)
     {
         string dir;
         try
         {
-            dir = InstallFlow.ValidateDir(DirBox.Text);
+            if (string.IsNullOrWhiteSpace(path))
+                throw new InvalidOperationException("请填写安装位置。");
+            dir = InstallFlow.ValidateDir(path.Trim());
+            if (!_preview) InstallFlow.Preflight(dir);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            ShowStartError("安装位置不是有效的路径，请重新填写。");
+            return;
         }
         catch (Exception ex)
         {
-            DirError.Text = ex.Message;
-            DirError.Visibility = Visibility.Visible;
-            return;
-        }
-        if (!_preview && !Payload.HasAll())
-        {
-            DirError.Text = "安装包不完整（内嵌产物缺失），请用 scripts/build-installer.ps1 重新构建。";
-            DirError.Visibility = Visibility.Visible;
+            ShowStartError(ex.Message);
             return;
         }
 
-        _cts = new CancellationTokenSource();
+        if (_phase == Phase.Failed && !_preview) SetupLog.Write("用户点击重试");
+        StartRun(dir);
+    }
+
+    private void ShowStartError(string message)
+    {
+        if (_phase == Phase.Failed)
+        {
+            // 未开始任何步骤：留在失败页，不重置进度，也不再次补偿。
+            FailReason.Text = "重试前检查未通过：" + message;
+            FailDetail.Text = "未开始重试，也未执行清理。";
+        }
+        else
+        {
+            ShowDirError(message);
+        }
+    }
+
+    // ---------- 进度页：运行 / 失败 / 重试 ----------
+
+    private void StartRun(string dir)
+    {
         _flow = new InstallFlow(dir, DesktopShortcutBox.IsChecked == true);
-        SwitchTo(ProgressPage);
         var steps = _flow.BuildSteps();
-        BuildStepList(steps);
+        SwitchTo(ProgressPage);
+        ResetProgress(steps);
         RunSteps(steps, dir);
+    }
+
+    /// 失败后重试：同一目录，重新预检通过后再从头跑。步骤本身可重入，不需要额外回滚。
+    private void OnRetryClick(object sender, RoutedEventArgs e)
+    {
+        if (_phase == Phase.Failed && _flow is { } flow) TryStartRun(flow.InstallDir);
+    }
+
+    private void OnBackClick(object sender, RoutedEventArgs e)
+    {
+        _phase = Phase.Welcome;
+        SwitchTo(WelcomePage);
+        RefreshDirHint();
+        DirBox.Focus();
+        DirBox.SelectAll();
+    }
+
+    /// 经 explorer 打开日志：本进程持管理员令牌，直接 Start 记事本会得到一个提权的编辑器；
+    /// explorer 把请求转给用户会话里已在跑的 shell，以普通身份用默认程序打开。
+    private void OnOpenLogClick(object sender, RoutedEventArgs e)
+    {
+        var target = File.Exists(SetupLog.FilePath) ? SetupLog.FilePath : SetupLog.Dir;
+        var explorer = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+        try { Process.Start(new ProcessStartInfo(explorer, "\"" + target + "\"") { UseShellExecute = true }); }
+        catch { /* 打不开就算了，路径已经写在失败面板里 */ }
+    }
+
+    private void ResetProgress(IReadOnlyList<InstallFlow.Step> steps)
+    {
+        _phase = Phase.Running;
+        ProgressTitle.Text = _preview ? "正在预览" + _verb + "流程…" : "正在" + _verb + "…";
+        FailPanel.Visibility = Visibility.Collapsed;
+        Bar.Foreground = (Brush)FindResource("AccentBrush");
+        SetBar(0, animate: false);
+        BuildStepList(steps);
+    }
+
+    private void ShowFailure(int index, string stepTitle, Exception ex, InstallTransaction.Result? rollback = null)
+    {
+        _phase = Phase.Failed;
+        MarkStep(index, StepState.Failed, "失败");
+        // 仅保留失败步骤及相邻的两个已完成步骤，给回退详情和操作按钮留出空间。
+        for (var i = 0; i < _rows.Count; i++)
+            ((FrameworkElement)StepList.Children[i]).Visibility = i >= index - 2 && i <= index
+                ? Visibility.Visible : Visibility.Collapsed;
+        ProgressTitle.Text = _verb + "失败";
+        Bar.Foreground = (Brush)FindResource("ErrBrush");
+        var (reason, raw) = SetupErrors.Describe(ex);
+        FailReason.Text = $"「{stepTitle}」没有完成：{reason}";
+        var detail = new List<string>();
+        if (!string.IsNullOrEmpty(raw) && raw != reason) detail.Add("系统信息：" + raw);
+        if (rollback is not null)
+        {
+            detail.Add(rollback.Summary);
+            detail.AddRange(rollback.Notes);
+            if (rollback.RetainedBackup is not null) detail.Add("暂存和备份位置见日志。");
+        }
+        if (!_preview) detail.Add("日志：" + SetupLog.FilePath);
+        FailDetail.Text = string.Join("\n", detail);
+        FailPanel.Visibility = Visibility.Visible;
+    }
+
+    /// Preview 只走标题；真实流程在成功提交或回退完成前一直保持 Running。
+    private async void RunSteps(IReadOnlyList<InstallFlow.Step> steps, string dir)
+    {
+        var flow = _flow!;
+        if (!_preview) SetupLog.Write(_verb + "开始，目标目录=" + dir + "，版本=" + InstallFlow.VersionText());
+        for (var i = 0; i < steps.Count; i++)
+        {
+            ProgressCount.Text = $"{i + 1} / {steps.Count}";
+            MarkStep(i, StepState.Running);
+            try
+            {
+                string? note = null;
+                if (_preview)
+                {
+                    // 慢速推进：给截屏留时间窗（autoRun 档由跨进程编排触发，节奏放宽到 3s/步）
+                    await Task.Delay(_autoRun ? 3000 : 600);
+                }
+                else
+                {
+                    note = await Task.Run(steps[i].Run);
+                    SetupLog.Write($"步骤完成[{i}]：{steps[i].Title}" + (string.IsNullOrEmpty(note) ? "" : "（" + note + "）"));
+                }
+                MarkStep(i, StepState.Done, note);
+                SetBar((i + 1) * 100.0 / steps.Count);
+            }
+            catch (Exception ex)
+            {
+                InstallTransaction.Result? result = null;
+                if (!_preview)
+                {
+                    SetupLog.Write($"步骤失败[{i}]：{steps[i].Title}：{SetupErrors.ForLog(ex)}");
+                    MarkStep(i, StepState.Failed, "失败");
+                    ProgressTitle.Text = "正在撤销本次改动…";
+                    var log = new List<string>();
+                    result = await Task.Run(() => flow.Rollback(log));
+                    foreach (var line in log) SetupLog.Write("回退：" + line);
+                }
+
+                ShowFailure(i, steps[i].Title, ex, result);
+                return;
+            }
+        }
+        string? cleanupWarning = null;
+        if (!_preview)
+        {
+            cleanupWarning = await Task.Run(flow.Commit);
+            if (cleanupWarning is not null) SetupLog.Write(cleanupWarning);
+            SetupLog.Write(_verb + "完成");
+        }
+        _phase = Phase.Done;
+        SetBar(100);
+        SwitchTo(DonePage);
+        DoneTitle.Text = _verb + "完成";
+        DoneNote.Text = "已安装到 " + dir +
+                        (_preview ? "\n（预览模式：未写入任何文件、未注册任何服务）"
+                                  : "\n采集服务正在运行，打开主界面即可查看实时流量。")
+                        + (cleanupWarning is null ? "" : "\n暂存目录未能清理，详情见安装日志。");
     }
 
     private void OnFinishClick(object sender, RoutedEventArgs e)
@@ -140,22 +353,39 @@ public partial class MainWindow : Window
         Close();
     }
 
-    /// 离屏验收：把进度页摆到「2 完成 + 1 进行」的状态（App.ShotAll 调用）。
+    // ---------- 离屏验收（App.ShotAll 调用）----------
+
+    /// 进度页：「2 完成 + 1 进行」。
     public void EnterProgressShot()
     {
         SwitchTo(ProgressPage);
         var steps = new InstallFlow(Defs.DefaultInstallDir).BuildSteps();
-        BuildStepList(steps);
-        MarkStep(0, "done");
-        MarkStep(1, "run");
-        ProgressTitle.Text = "正在安装…";
+        ResetProgress(steps);
+        MarkStep(0, StepState.Done, "安装包与旧版备份已就绪");
+        MarkStep(1, StepState.Done, "已存在运行时");
+        MarkStep(2, StepState.Running);
+        ProgressCount.Text = $"3 / {steps.Count}";
+        SetBar(2 * 100.0 / steps.Count, animate: false);
     }
 
-    /// 离屏验收：完成页（App.ShotAll 调用）。
+    /// 失败页：用本次报障的真实异常（系统英文原文）走一遍翻译，看最终呈现。
+    public void EnterFailShot()
+    {
+        SwitchTo(ProgressPage);
+        var steps = new InstallFlow(Defs.DefaultInstallDir).BuildSteps();
+        ResetProgress(steps);
+        MarkStep(0, StepState.Done, "没有发现旧版本");
+        ProgressCount.Text = $"2 / {steps.Count}";
+        SetBar(100.0 / steps.Count, animate: false);
+        var inner = new InvalidOperationException("The security identifier is not allowed to be the owner of this object.");
+        ShowFailure(1, steps[1].Title, new InvalidOperationException(
+            "无法设置安装目录的访问权限（" + Defs.DefaultInstallDir + "）。请换一个本机 NTFS 磁盘上的目录后重试。", inner));
+    }
+
     public void EnterDoneShot()
     {
         SwitchTo(DonePage);
-        Bar.Value = 100;
+        SetBar(100, animate: false);
         DoneNote.Text = "已安装到 " + Defs.DefaultInstallDir +
                         "\n采集服务已随系统启动，打开主界面即可查看实时流量。";
     }
@@ -169,106 +399,115 @@ public partial class MainWindow : Window
         DonePage.Visibility = page == DonePage ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private readonly List<TextBlock> _stepRows = new();
+    /// 进度条缓动到目标值：WebView2 这类长步骤之后硬跳一大截很突兀。
+    /// 系统关了动画（客户区动画）时直接跳；截图走 animate:false 拿确定值。
+    private void SetBar(double value, bool animate = true)
+    {
+        value = Math.Clamp(value, 0, 100);
+        if (!animate || !SystemParameters.ClientAreaAnimation)
+        {
+            Bar.BeginAnimation(RangeBase.ValueProperty, null);
+            Bar.Value = value;
+            return;
+        }
+        Bar.BeginAnimation(RangeBase.ValueProperty, new DoubleAnimation(value, TimeSpan.FromMilliseconds(260))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        });
+    }
 
     private void BuildStepList(IReadOnlyList<InstallFlow.Step> steps)
     {
         StepList.Children.Clear();
-        _stepRows.Clear();
+        _rows.Clear();
         foreach (var step in steps)
         {
-            var row = new TextBlock
+            var glyph = new Border { Width = 16, Height = 16, VerticalAlignment = VerticalAlignment.Center };
+            var title = new TextBlock
             {
-                Text = "·  " + step.Title,
+                Text = step.Title,
                 FontSize = 13,
-                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#9AA0A6")),
-                Margin = new Thickness(0, 7, 0, 0),
+                Margin = new Thickness(10, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
             };
-            StepList.Children.Add(row);
-            _stepRows.Add(row);
+            var detail = new TextBlock
+            {
+                FontSize = 12,
+                Foreground = (Brush)FindResource("Text3Brush"),
+                Margin = new Thickness(12, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+            var line = new DockPanel { Margin = new Thickness(0, 9, 0, 0), LastChildFill = true };
+            DockPanel.SetDock(glyph, Dock.Left);
+            DockPanel.SetDock(title, Dock.Left);
+            line.Children.Add(glyph);
+            line.Children.Add(title);
+            line.Children.Add(detail);
+            StepList.Children.Add(line);
+            var row = new StepRow(glyph, title, detail);
+            _rows.Add(row);
+            MarkStep(_rows.Count - 1, StepState.Pending);
         }
     }
 
-    private void MarkStep(int index, string state)
+    /// 状态语义色对齐 v2：进行=反白（accent）、完成=--ok、失败=--error、待办=text-3。
+    /// 细节行放步骤返回的说明（目录、服务名、WebView2 版本…），满了就省略号截断。
+    private void MarkStep(int index, StepState state, string? detail = null)
     {
-        if (index < 0 || index >= _stepRows.Count) return;
-        var row = _stepRows[index];
-        var title = row.Text[3..]; // 去掉前缀符号重新着色
-        row.Text = state switch
+        if (index < 0 || index >= _rows.Count) return;
+        var row = _rows[index];
+        row.Spin?.BeginAnimation(RotateTransform.AngleProperty, null); // 停掉上一态的转圈
+        row.Spin = null;
+
+        var (titleBrush, glyph) = state switch
         {
-            "run" => "▸  " + title,
-            "done" => "✓  " + title,
-            "fail" => "✕  " + title,
-            _ => row.Text,
+            StepState.Running => ("TextBrush", (UIElement)SpinnerGlyph(row)),
+            StepState.Done => ("Text2Brush", StrokeGlyph("M4,8.5 L7,11.5 L12.5,5", "OkBrush")),
+            StepState.Failed => ("ErrBrush", StrokeGlyph("M5,5 L11,11 M11,5 L5,11", "ErrBrush")),
+            _ => ("Text3Brush", (UIElement)new System.Windows.Shapes.Ellipse
+            {
+                Width = 5, Height = 5,
+                Fill = (Brush)FindResource("Text3Brush"),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            }),
         };
-        // 语义色对齐 v2：进行=反白（accent 语义）、完成=--ok、失败=--error、待办=text-3
-        var color = state switch
-        {
-            "run" => (Color)ColorConverter.ConvertFromString("#E3E5E9"),
-            "done" => (Color)ColorConverter.ConvertFromString("#4CC38A"),
-            "fail" => (Color)ColorConverter.ConvertFromString("#E57373"),
-            _ => (Color)ColorConverter.ConvertFromString("#686E77"),
-        };
-        row.Foreground = new SolidColorBrush(color);
-        Bar.Value = state == "done" ? Math.Min(100, (index + 1) * 100.0 / _stepRows.Count) : Bar.Value;
+        row.Glyph.Child = glyph;
+        row.Title.Foreground = (Brush)FindResource(titleBrush);
+        row.Detail.Text = detail ?? "";
+        row.Detail.Foreground = (Brush)FindResource(state == StepState.Failed ? "ErrBrush" : "Text3Brush");
     }
 
-    /// 步骤驱动。preview 模式：不执行动作，按固定节奏推进，供截屏验收。
-    /// 真实流程每步写 ProgramData\NetPeek\setup.log（用户报障的唯一证据面），
-    /// 失败时调 Compensate 尽力清理已注册的服务/快捷方式/卸载键。
-    private async void RunSteps(IReadOnlyList<InstallFlow.Step> steps, string dir)
+    private ShapePath StrokeGlyph(string data, string brushKey) => new()
     {
-        var ct = _cts?.Token ?? CancellationToken.None;
-        SetupLog.Write("安装开始，目标目录=" + dir + "，版本=" + InstallFlow.VersionText());
-        ProgressTitle.Text = _preview ? "正在预览安装流程…" : "正在安装…";
-        for (var i = 0; i < steps.Count; i++)
+        Data = Geometry.Parse(data),
+        Stroke = (Brush)FindResource(brushKey),
+        StrokeThickness = 1.6,
+        StrokeStartLineCap = PenLineCap.Round,
+        StrokeEndLineCap = PenLineCap.Round,
+        StrokeLineJoin = PenLineJoin.Round,
+    };
+
+    /// 进行中：270° 细弧匀速转圈。纯字符「▸」看不出有没有卡死，转圈能。
+    private ShapePath SpinnerGlyph(StepRow row)
+    {
+        var spin = new RotateTransform(0, 8, 8);
+        var arc = new ShapePath
         {
-            if (ct.IsCancellationRequested) return; // 用户已确认退出：止步于当前进度
-            MarkStep(i, "run");
-            try
-            {
-                if (_preview)
-                {
-                    // 慢速推进：给截屏留时间窗（autoRun 档由跨进程编排触发，节奏放宽到 3s/步）
-                    await Task.Delay(_autoRun ? 3000 : 600, ct);
-                }
-                else
-                {
-                    var note = await Task.Run(steps[i].Run);
-                    SetupLog.Write($"步骤完成[{i}]：{steps[i].Title}" + (string.IsNullOrEmpty(note) ? "" : "（" + note + "）"));
-                }
-                MarkStep(i, "done");
-            }
-            catch (OperationCanceledException)
-            {
-                return; // 等待推进时被取消：与循环头的检查同语义，安静收场
-            }
-            catch (Exception ex)
-            {
-                MarkStep(i, "fail");
-                SetupLog.Write($"步骤失败[{i}]：{steps[i].Title}：{ex.Message}");
-                if (ct.IsCancellationRequested) return; // 窗口已关：不再补偿、不再弹框
-
-                var comp = new List<string>();
-                try { await Task.Run(() => _flow!.Compensate(i, comp)); }
-                catch { /* 补偿尽力而为 */ }
-                foreach (var line in comp) SetupLog.Write("补偿清理：" + line);
-
-                ProgressTitle.Text = "安装失败";
-                // 不挂 owner：用户可能已经把窗口关掉，对已关闭窗口 Show(owner) 会抛
-                // InvalidOperationException，async void 里没人接 —— 进程直接崩。
-                MessageBox.Show(steps[i].Title + "失败：\n" + ex.Message +
-                                "\n\n已尽力清理本次安装注册的服务与卸载项，程序文件保留在 " +
-                                _flow!.InstallDir + "（重装可直接覆盖）。\n\n日志：" + SetupLog.FilePath,
-                    "NetPeek 安装程序", MessageBoxButton.OK, MessageBoxImage.Error);
-                return;
-            }
+            Data = Geometry.Parse("M8,2.5 A5.5,5.5 0 1 1 2.5,8"),
+            Stroke = (Brush)FindResource("TextBrush"),
+            StrokeThickness = 1.6,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            RenderTransform = spin,
+        };
+        if (SystemParameters.ClientAreaAnimation)
+        {
+            spin.BeginAnimation(RotateTransform.AngleProperty,
+                new DoubleAnimation(0, 360, TimeSpan.FromSeconds(0.9)) { RepeatBehavior = RepeatBehavior.Forever });
+            row.Spin = spin;
         }
-        SetupLog.Write("安装完成");
-        Bar.Value = 100;
-        SwitchTo(DonePage);
-        DoneNote.Text = "已安装到 " + dir +
-                        (_preview ? "\n（预览模式：未写入任何文件、未注册任何服务）"
-                                  : "\n采集服务已随系统启动，打开主界面即可查看实时流量。");
+        return arc;
     }
 }

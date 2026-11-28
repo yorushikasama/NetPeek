@@ -8,6 +8,13 @@ public interface ISnapshotSource
     /// <summary>返回当前累计状态的一帧快照。需线程安全，供定时推送调用。</summary>
     TrafficSnapshot GetSnapshot();
 
+    /// <summary>可选的采样时间戳：与快照状态同一次采样，使用单调时钟的原始单位，扣除已暂停时间。</summary>
+    internal TrafficSnapshot GetSnapshot(out long? activeTimestamp)
+    {
+        activeTimestamp = null;
+        return GetSnapshot();
+    }
+
     /// <summary>暂停监控：停止统计新事件，快照上报 <c>Status = "paused"</c>，速率为 0（累计值保持不变）。</summary>
     void Pause();
 
