@@ -187,11 +187,6 @@ pub fn send_control_command(command: String) -> Result<(), String> {
 /// 唤出主界面（迷你窗「主界面」按钮）。
 #[tauri::command]
 pub fn show_main_window(app: AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-        crate::notify_visibility(&app, "main", true);
-    }
+    crate::show_main(&app);
     Ok(())
 }

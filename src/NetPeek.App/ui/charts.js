@@ -4,7 +4,7 @@
 // bespoke 代码，每条视觉规则都要自己实现、自己圆；ECharts 把这些换成标准视觉语言
 //（十字准线、共享悬浮卡、优雅刻度），用户一眼就懂。
 //
-// 对外 API 与手写版完全一致：line(el, opt) / bars(el, opt) / axisBytes / axisRate，
+// line(el, opt) 画实时速率；bars(el, opt) 画按日期或时段分组的历史累计量。
 // 调用点（main.js / history-ui.js）不需要知道底下换了引擎。el 是容器 div
 //（ECharts 自己在里面建 canvas）。
 //
@@ -235,15 +235,26 @@
   }
 
   // ---------- 折线图 ----------
-  // series = [{ values, color, label }]；values 右对齐进 window 个槽位，
-  // 新点从右侧进入。dashFrom ≥ 0 时从该下标起尾段转虚线（暂停态，§2.8）。
-
+  // times 与各 series 的 values 按采样帧对齐；时间戳单位为毫秒，window 单位为秒。
+  // 横轴以最新一帧为「现在」，包括只剩坐标轴时也保留 60 秒的端点标注。
   function line(el, opt) {
     const entry = acquire(el);
     if (!entry) return;
-    const slots = Math.max(2, opt.window || 60);
+    const times = opt.times || [];
+    const end = times.at(-1) ?? 0;
+    const seconds = opt.window || 60;
+    const span = seconds * 1000;
+    const start = end - span;
+    const xLabels = [`${seconds} 秒前`, '现在'];
     const series = opt.series || [];
-    const empty = opt.axesOnly || !series.length || !series.some((s) => s.values.length);
+    const empty = opt.axesOnly || !times.length || !series.length;
+    const xAxis = {
+      type: 'value', min: start, max: end, interval: span,
+      axisLine: { show: true, lineStyle: { color: cssVar('--line') || '#32363e' } },
+      axisTick: { show: false },
+      axisLabel: { ...axisLabelOpt(), formatter: (t) => t === start ? xLabels[0] : t === end ? xLabels[1] : '' },
+      splitLine: { show: false },
+    };
 
     let dataMax = 0;
     for (const s of series) for (const v of s.values) if (v > dataMax) dataMax = v;
@@ -252,31 +263,31 @@
     // 没有采样（含 offline 的 axesOnly）时退回待机量程，见 IDLE_RATE。
     const yMax = niceMax(opt.yMax || (dataMax > 0 ? dataMax * 1.06 : IDLE_RATE));
     const fmtY = opt.formatY || axisRate;
+    const grid = gridFor({ xLabels }, yGutter(yMax, fmtY));
 
     if (empty) {
       setShape(entry, 'L|empty', {
         animation: false,
-        grid: gridFor(opt, yGutter(yMax, fmtY)),
+        grid,
         tooltip: { show: false },
-        xAxis: emptyXAxis(slots, opt.xLabels),
+        xAxis,
         yAxis: yAxisOpt(yMax, fmtY),
         series: [],
       });
       return;
     }
 
-    const dash = typeof opt.dashFrom === 'number' && opt.dashFrom >= 0;
+    const dash = opt.pausedAt != null && opt.pausedAt <= end;
     const tipSuffix = opt.tipSuffix || '';
-    const names = [];
     const seriesOpt = [];
     for (const s of series) {
-      const pad = slots - s.values.length;
-      // 悬浮卡按 name 聚合去重：实线段和虚线段是两个 series，共用同一个名字
-      if (!names.includes(s.label || '')) names.push(s.label || '');
+      const data = times.map((t, i) => [t, s.values[i]]);
       const base = {
         name: s.label || '',
         type: 'line',
+        encode: { x: 0, y: 1, itemId: 0 },
         smooth: 0.4,
+        smoothMonotone: 'x',
         symbol: 'circle',
         showSymbol: false,
         lineStyle: { width: 2, color: s.color },
@@ -294,89 +305,61 @@
         emphasis: { scale: 2 },
       };
       if (!dash) {
-        seriesOpt.push({ ...base, data: padData(s.values, pad, slots) });
+        seriesOpt.push({ ...base, data });
       } else {
-        // 实线段 0..dashFrom、虚线段 dashFrom..末尾，两个 series 拼一条曲线。
-        // 虚线段 z 高一档、不带面积填充，接缝处虚线压在实线上面。
-        const df = opt.dashFrom;
-        seriesOpt.push({
-          ...base, z: 3,
-          data: splitData(s.values, pad, slots, df, false),
-        });
+        // 两段共享第一帧暂停采样，虚线压在实线上方，不带面积填充。
+        // 暂停时刻滑出窗口后，窗口内只剩虚线。
+        seriesOpt.push({ ...base, z: 3, data: data.filter(([t]) => t <= opt.pausedAt) });
         seriesOpt.push({
           ...base, z: 4, areaStyle: undefined,
           lineStyle: { width: 2, color: s.color, type: [4, 3], opacity: 0.9 },
-          data: splitData(s.values, pad, slots, df, true),
+          data: data.filter(([t]) => t >= opt.pausedAt),
         });
       }
     }
 
-    setShape(entry, `L|${seriesOpt.length}|${dash}|${slots}`, {
+    setShape(entry, `L|${seriesOpt.length}|${dash}`, {
       ...animOpt(),
-      grid: gridFor(opt, yGutter(yMax, fmtY)),
+      grid,
       tooltip: {
         ...tooltipBase(),
         trigger: 'axis',
-        axisPointer: { type: 'line', lineStyle: { color: cssVar('--line') || '#32363e', width: 1 } },
+        axisPointer: { type: 'line', snap: true, lineStyle: { color: cssVar('--line') || '#32363e', width: 1 } },
         formatter: (params) => {
-          if (!params || !params.length) return '';
-          const idx = params[0].dataIndex;
-          const left = slots - 1 - idx;
+          const time = params?.[0]?.value?.[0];
+          if (time == null) return '';
           const rows = [];
           const seen = new Set();
           for (const p of params) {
-            // trigger:'axis' 时 p.name 是类目值（这里多为空串），系列名在 p.seriesName
-            if (p.value == null || seen.has(p.seriesName) || !names.includes(p.seriesName)) continue;
+            const [t, v] = p.value || [];
+            if (t !== time || !Number.isFinite(v) || seen.has(p.seriesName)) continue;
             seen.add(p.seriesName);
-            rows.push(`<div>${p.marker}${esc(p.seriesName)}&nbsp;&nbsp;<b>${fmtFull(p.value, tipSuffix)}</b></div>`);
+            rows.push(`<div>${p.marker}${esc(p.seriesName)}&nbsp;&nbsp;<b>${fmtFull(v, tipSuffix)}</b></div>`);
           }
-          return `<div style="color:${esc(cssVar('--text-2') || '#9ba1a9')};margin-bottom:2px">${left > 0 ? esc(`${left} 秒前`) : '现在'}</div>${rows.join('')}`;
+          if (!rows.length) return '';
+          const age = (end - time) / 1000;
+          const title = age > 0 ? `${age} 秒前` : '现在';
+          return `<div style="color:${esc(cssVar('--text-2') || '#9ba1a9')};margin-bottom:2px">${esc(title)}</div>${rows.join('')}`;
         },
       },
-      xAxis: lineXAxis(slots, opt.xLabels),
+      xAxis,
       yAxis: yAxisOpt(yMax, fmtY),
       series: seriesOpt,
     });
     entry.played = true;
   }
 
-  function padData(values, pad, slots) {
-    const out = new Array(slots).fill(null);
-    for (let i = 0; i < values.length; i++) out[pad + i] = values[i];
-    return out;
-  }
-
-  function splitData(values, pad, slots, df, dashedHalf) {
-    const out = new Array(slots).fill(null);
-    for (let i = 0; i < values.length; i++) {
-      // 边界点 df 同时落进实线(i<=df)和虚线(i>=df)两个 series：两段共享这个点，
-      // 虚线段的头才压得住实线段的尾，消除接缝处 connectNulls:false 造成的 1px 断裂。
-      const keep = dashedHalf ? i >= df : i <= df;
-      if (keep) out[pad + i] = values[i];
-    }
-    return out;
-  }
-
-  function lineXAxis(slots, xLabels) {
-    const labels = new Array(slots).fill('');
-    if (xLabels && xLabels.length) {
-      labels[0] = xLabels[0];
-      labels[slots - 1] = xLabels[xLabels.length - 1];
-    }
+  function emptyBarXAxis(xLabels) {
+    const first = xLabels?.length ? xLabels[0] : '';
+    const last = xLabels?.length ? xLabels.at(-1) : '';
     return {
       type: 'category',
-      boundaryGap: false,
-      data: labels,
-      // 与网格线同一档：折线脚底那根基线要能看见，曲线落底时才读得出是 0。
+      boundaryGap: true,
+      data: [first, last],
       axisLine: { lineStyle: { color: cssVar('--line') || '#32363e' } },
       axisTick: { show: false },
-      axisLabel: { ...axisLabelOpt(), interval: (i) => i === 0 || i === slots - 1 },
+      axisLabel: { ...axisLabelOpt(), interval: 0 },
     };
-  }
-
-  function emptyXAxis(slots, xLabels) {
-    const axis = lineXAxis(slots, xLabels);
-    return { ...axis, data: xLabels && xLabels.length ? xLabels.slice(0, 2) : [''] };
   }
 
   // ---------- 柱状图 ----------
@@ -401,7 +384,7 @@
         animation: false,
         grid: gridFor(opt, yGutter(yMax, fmtY)),
         tooltip: { show: false },
-        xAxis: { ...lineXAxis(2, opt.xLabels), boundaryGap: true },
+        xAxis: emptyBarXAxis(opt.xLabels),
         yAxis: yAxisOpt(yMax, fmtY),
         series: [],
       });

@@ -23,32 +23,44 @@ internal sealed class InstallFlow
         DesktopShortcut = desktopShortcut;
     }
 
-    /// 步骤按依赖排序：先清场（旧版/旧服务），再写文件（此时文件锁一定已释放），
-    /// 然后是 WebView2 运行时（主程序没它起不来）、建服务、快捷方式、卸载键。
-    /// 任何一步抛异常都中止安装并在 UI 报告原因（外加 Compensate 补偿清理）。
+    private readonly InstallTransaction _transaction = new();
+    private InstallFile[] _files = [];
+    private (string Live, string Staged, string? Backup)[] _shortcuts = [];
+    private InstallRegistrySnapshot? _uninstall;
+    private bool _canRestoreFiles = true;
+    private bool _oldImagePathNeedsRestore;
+    private string? _oldImagePath;
+    private bool _hadService;
+    private Guid _volumeId;
+    private string CollectorDir => Path.Combine(InstallDir, Defs.CollectorRelDir);
+
+    private void CheckInstallVolume() => InstallVolume.RequireIdentity(InstallDir, _volumeId, InstallVolume.Resolve);
+
+    private void CheckBeforeSwitch()
+    {
+        CheckInstallVolume();
+        InstallFile.CheckCollectorDirectory(CollectorDir);
+    }
+
     public List<Step> BuildSteps() => new()
     {
-        new("清理旧版本", RemoveLegacy),
-        new("解压程序文件", WriteFiles),
+        new("暂存安装包并备份旧版", Prepare),
         new("确保 WebView2 运行时", EnsureWebView2),
+        new("停止旧版并切换程序文件", SwitchFiles),
         new("安装并启动采集服务", SetupService),
         new("创建快捷方式", CreateShortcuts),
         new("登记卸载信息", WriteUninstallKey),
     };
 
-    /// 安装目录防呆：拒绝盘根与系统目录本身，避免用户把「安装到」选成
-    /// C:\Program Files 之类的一级目录后被 rd /s /q 误伤。
-    ///
-    /// 盘根判定不能只枚举 C:\：多盘机器把目录选成 D:\、E:\ 同样能通过校验，
-    /// 而卸载器 SelfDelete 对「安装目录里的 setup.exe」会 rd /s /q 整个目录 ——
-    /// 装在盘根等于授权它删整个盘。所以这里用 GetPathRoot 通用判定，任何盘根都拒。
+    public InstallTransaction.Result Rollback(List<string> log) => _transaction.Rollback(log);
+    public string? Commit() => _transaction.Commit();
+
+    /// 盘根及系统目录不是专用安装目录；在进行任何安装或清理前拒绝。
     public static string ValidateDir(string dir)
     {
         var full = Path.GetFullPath(dir).TrimEnd('\\');
 
-        // 拒绝 cmd/shell 元字符：卸载时 SelfDelete 会把安装目录拼进 cmd /c 字符串
-        // （del/rd），路径含 & | ^ < > " % 会造成命令拆分/注入。合法安装路径不该有这些，
-        // 直接在入口挡掉，从源头消除注入面。
+        // 继续拒绝旧安装器不支持的路径字符，以免生成不兼容的卸载登记。
         if (full.IndexOfAny(new[] { '&', '|', '^', '<', '>', '"', '%' }) >= 0)
             throw new InvalidOperationException("安装目录不能包含 & | ^ < > \" % 等特殊字符，请另选目录。");
 
@@ -75,79 +87,112 @@ internal sealed class InstallFlow
         return full;
     }
 
-    private string RemoveLegacy()
+    private string Prepare()
     {
-        var notes = new List<string>();
+        var volume = InstallVolume.Query(InstallDir);
+        CheckRegisteredVolume();
+        _volumeId = volume.Id;
+        CheckBeforeSwitch();
+        var work = Path.Combine(volume.Root, ".NetPeek-setup-" + Guid.NewGuid().ToString("N"));
+        InstallTransaction.CreateProtectedDirectory(work, InstallDirSecurity(allowUsers: false));
+        _transaction.Workspace = work;
+        _transaction.CheckWorkspaceVolume = () => InstallVolume.RequireIdentity(work, _volumeId, InstallVolume.Resolve);
+        var staged = Path.Combine(work, "new");
+        var old = Path.Combine(work, "backup");
+        _transaction.TrackScratch(staged, isDirectory: true);
+        _transaction.TrackScratch(old, isDirectory: true);
+        // 同卷移动保留对象 ACL，给新程序单独设置最终访问权限。
+        InstallTransaction.CreateProtectedDirectory(staged, InstallDirSecurity());
+        Directory.CreateDirectory(old);
+        var files = new List<InstallFile>
+        {
+            new(Path.Combine(InstallDir, Defs.AppExeName), Path.Combine(staged, Defs.AppExeName), Path.Combine(old, Defs.AppExeName), false),
+            new(Path.Combine(InstallDir, Defs.CollectorRelDir), Path.Combine(staged, Defs.CollectorRelDir), Path.Combine(old, Defs.CollectorRelDir), true),
+        };
+        var self = Environment.ProcessPath ?? throw new InvalidOperationException("找不到当前安装器文件。");
+        var setup = Path.Combine(InstallDir, Defs.SetupExeName);
+        if (!string.Equals(self, setup, StringComparison.OrdinalIgnoreCase))
+            files.Add(new(setup, Path.Combine(staged, Defs.SetupExeName), Path.Combine(old, Defs.SetupExeName), false));
+        _files = files.ToArray();
+        foreach (var file in _files) file.Snapshot(_transaction);
 
-        // 1) MSI 时代（WiX）：按 DisplayName 枚举出 ProductCode，静默卸载。
-        //    upgradeCode 不能直接喂给 msiexec /x，必须找真正的 ProductCode。
+        File.WriteAllBytes(_files[0].Staged, Payload.Read(Payload.AppResource));
+        Directory.CreateDirectory(_files[1].Staged);
+        File.WriteAllBytes(Path.Combine(staged, Defs.CollectorExeRelPath), Payload.Read(Payload.CollectorResource));
+        if (_files.Length == 3) File.Copy(self, _files[2].Staged);
+
+        PrepareShortcuts(work);
+        _uninstall = new InstallRegistrySnapshot(Registry.LocalMachine, Defs.UninstallKeyPath, UninstallValueNames);
+        _uninstall.Capture();
+        return "安装包与旧版备份已就绪";
+    }
+
+    private string SwitchFiles()
+    {
+        CheckBeforeSwitch();
+        var notes = new List<string>();
+        // MSI 不属于本事务；即使 msiexec 报错，也不能保证没有外部改动。
         foreach (var code in FindMsiProductCodes(Defs.LegacyMsiDisplayName))
         {
+            CheckBeforeSwitch();
+            _transaction.Note("旧 MSI 的卸载不在回退范围内，失败后可能需要重新安装该旧版。", retainBackup: true);
             RunMsiexec($"/x {code} /qn /norestart");
             notes.Add("已卸载旧 MSI 版 " + code);
         }
 
-        // 2) 主应用还在跑（覆盖安装/升级）：关窗口 → 等待 → 强杀（托盘常驻会让
-        //    CloseMainWindow 只隐藏不退出，所以超时必须 Kill，否则文件写入撞锁）。
-        KillApp(InstallDir, Defs.AppExeName, notes);
-
-        // 3) 旧采集服务：停 + 删。此时 Collector 进程随服务退出，collector 目录解锁。
-        if (Svc.Exists(Defs.ServiceName))
+        var name = Defs.ServiceName;
+        var state = Svc.GetState(name);
+        if (state is not (Svc.State.Missing or Svc.State.Stopped or Svc.State.Running))
+            throw new InvalidOperationException("旧采集服务处于不稳定状态，未切换文件。请等待或重启后重试。");
+        _hadService = state != Svc.State.Missing;
+        if (_hadService)
         {
-            Svc.Stop(Defs.ServiceName);
-            var del = Svc.Delete(Defs.ServiceName);
-            // 等 STOPPED 而不是固定 Sleep：卡在 STOP_PENDING 的服务只被 sc delete
-            // 标记删除，紧接着重建同名服务会撞 1072。等不到不在这里中止 —— 下面
-            // SetupService 还有一次兜底，那里才把「等不到」升级为可操作的报错。
-            if (!Svc.WaitStopped(Defs.ServiceName, 10_000))
-                notes.Add("旧服务未在 10 秒内完全停止，重建同名服务可能失败（重启系统后可解）");
-            notes.Add(del.Ok ? "已移除旧服务" : "旧服务移除返回非零（视为不存在）：" + del.Output);
+            using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + name);
+            _oldImagePath = key?.GetValue("ImagePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+            if (string.IsNullOrWhiteSpace(_oldImagePath)) throw new InvalidOperationException("无法备份旧采集服务的启动路径。");
         }
-        return string.Join("；", notes.Count > 0 ? notes : ["没有发现旧版本"]);
-    }
+        CheckBeforeSwitch();
+        if (state == Svc.State.Running)
+        {
+            _transaction.Record("旧采集服务运行状态", () =>
+            {
+                CheckInstallVolume();
+                if (!_canRestoreFiles || _files[1].UndoFailed || _oldImagePathNeedsRestore)
+                    throw new InvalidOperationException("旧采集器文件或服务路径未恢复，没有重新启动服务。");
+                if (Svc.GetState(name) == Svc.State.Running) return;
+                Svc.StopConfirmed(name);
+                Svc.StartRunning(name);
+            });
+            Svc.StopConfirmed(name);
+        }
 
-    private string WriteFiles()
-    {
-        Directory.CreateDirectory(InstallDir);
-        // 建目录后立刻加固 ACL：采集服务以 LocalSystem 运行，其 EXE 落在这里。若安装目录
-        // 落在非管理员可写的位置（ProgramData / Public 等），标准用户就能覆盖 collector EXE
-        // 或在旁边放劫持 DLL，从而提权到 SYSTEM。这里断掉继承、显式收权（SYSTEM/管理员完全控制，
-        // Users 只读+执行），使 EXE 即便装在宽松父目录下也不可被普通用户写入。
-        try
+        CheckBeforeSwitch();
+        KillApp(InstallDir, Defs.AppExeName, notes);
+        CheckBeforeSwitch();
+        if (!InstallFile.Exists(InstallDir, isDirectory: true))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(InstallDir)!);
+            InstallTransaction.CreateProtectedDirectory(InstallDir, InstallDirSecurity());
+            _transaction.Record("新安装目录", () => DeleteEmptyDirectory(InstallDir));
+        }
+        else
         {
             HardenDirAcl(InstallDir);
+            _transaction.Note("安装目录的访问权限加固不会撤销。");
         }
-        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException
-                                       or IOException or PrivilegeNotHeldException)
+        foreach (var file in _files)
         {
-            // 系统原文是英文的 Win32 文案，单独看不出是哪一步；包一层上下文，原文留在 InnerException 进日志
-            throw new InvalidOperationException(
-                "无法设置安装目录的访问权限（" + InstallDir + "）。请换一个本机 NTFS 磁盘上的目录后重试。", ex);
+            CheckBeforeSwitch();
+            _transaction.CheckWorkspaceVolume!();
+            file.Swap(_transaction, () =>
+            {
+                CheckInstallVolume();
+                _transaction.CheckWorkspaceVolume!();
+                return _canRestoreFiles;
+            });
         }
-        // 采集器 EXE 以 LocalSystem 运行，其所在目录里任何残留 DLL 都可能被旁路加载提权。
-        // HardenDirAcl 只收紧权限、不会移除已存在的文件，所以这里把采集器子目录清空重建，
-        // 杜绝「安装前预植入恶意 DLL、加固后反被锁在原地一起放行给 SYSTEM 加载」。
-        var collectorDir = Path.Combine(InstallDir, Defs.CollectorRelDir);
-        if (Directory.Exists(collectorDir))
-            Directory.Delete(collectorDir, recursive: true);
-        Directory.CreateDirectory(collectorDir);
-        File.WriteAllBytes(Path.Combine(InstallDir, Defs.AppExeName), Payload.Read(Payload.AppResource));
-        File.WriteAllBytes(Path.Combine(InstallDir, Defs.CollectorExeRelPath), Payload.Read(Payload.CollectorResource));
-
-        // 卸载器自复制：UninstallString 与开始菜单「卸载」快捷方式都指向
-        // 安装目录里的这份。NSIS/Inno 都会把卸载器装进 $INSTDIR——漏了这步，
-        // 控制面板点卸载就是对一个不存在的文件报错（对照业界标准查出的缺口）。
-        // 正在运行的 exe 可读共享，Copy 源自 Downloads 也没问题。
-        // 前置条件：运行的必须是单文件 bundle（Preflight 已挡构建树产物）——
-        // 这里只拷 exe，托管体留在旁边 dll 里的产物拷出去就是个空壳。
-        var self = Environment.ProcessPath;
-        if (self is not null && !string.Equals(
-                Path.GetFullPath(self), Path.Combine(InstallDir, Defs.SetupExeName),
-                StringComparison.OrdinalIgnoreCase))
-        {
-            File.Copy(self, Path.Combine(InstallDir, Defs.SetupExeName), overwrite: true);
-        }
-        return InstallDir;
+        notes.Add("已切换程序文件");
+        return string.Join("；", notes);
     }
 
     /// WebView2 运行时保障（对照微软官方分发文档实现的 downloadBootstrapper 等效流程）：
@@ -158,9 +203,13 @@ internal sealed class InstallFlow
         var installed = WebView2Runtime.FindVersion();
         if (installed is not null) return "已存在 " + installed;
 
-        // 引导器落到已加固的安装目录（HardenDirAcl 已保证普通用户不可写），而不是
-        // 世界可写的 %TEMP% —— 从 %TEMP% 提权执行 EXE 会招致 DLL 劫持（旁路加载同目录恶意 DLL）。
-        WebView2Runtime.InstallViaBootstrapper(InstallDir);
+        CheckBeforeSwitch();
+        _transaction.CheckWorkspaceVolume!();
+        // WebView2 是系统组件；运行成功或部分安装都不是本事务能撤销的。
+        _transaction.Note("WebView2 运行时的系统级安装不在回退范围内。");
+        var bootstrapper = Path.Combine(_transaction.Workspace!, WebView2Runtime.BootstrapperName);
+        _transaction.TrackScratch(bootstrapper);
+        WebView2Runtime.InstallViaBootstrapper(bootstrapper);
         var now = WebView2Runtime.FindVersion();
         return now is null
             ? "引导器执行完毕但未检出运行时（主程序可能需要重启后再开）"
@@ -169,63 +218,140 @@ internal sealed class InstallFlow
 
     private string SetupService()
     {
+        CheckBeforeSwitch();
         var bin = Path.Combine(InstallDir, Defs.CollectorExeRelPath);
 
-        // 双保险：上面 RemoveLegacy 已删过，这里再查一次——目录选择变化等场景下
-        // 旧服务可能还指向别的安装位置。
-        if (Svc.Exists(Defs.ServiceName))
+        var name = Defs.ServiceName;
+        if (_hadService)
         {
-            Svc.Stop(Defs.ServiceName);
-            Svc.Delete(Defs.ServiceName);
-            if (!Svc.WaitStopped(Defs.ServiceName, 10_000))
-                throw new InvalidOperationException(
-                    "旧采集服务未能在 10 秒内停止（可能卡在「停止中」状态），请重启系统后重新运行安装程序。");
+            if (!MatchesServicePath(_oldImagePath!, bin))
+            {
+                _oldImagePathNeedsRestore = true;
+                _transaction.Record("旧采集服务启动路径", () =>
+                {
+                    if (!_canRestoreFiles) throw new InvalidOperationException("采集服务尚未确认停止。");
+                    Svc.SetImagePath(name, _oldImagePath!);
+                    _oldImagePathNeedsRestore = false;
+                });
+                Svc.SetImagePath(name, "\"" + bin + "\"");
+            }
+        }
+        else
+        {
+            var create = Svc.Create(name, bin);
+            if (!create.Ok)
+            {
+                _transaction.Note("创建采集服务未确认成功，未删除未能确认归属的服务项。");
+                throw new InvalidOperationException("创建采集服务失败：" + create.Output);
+            }
+            _transaction.Record("本次新建的采集服务", () =>
+            {
+                if (!_canRestoreFiles) throw new InvalidOperationException("采集服务尚未确认停止。");
+                Svc.DeleteConfirmed(name);
+            });
+            Svc.SetDescription(name, Defs.ServiceDescription);
+            Svc.Recover(name);
         }
 
-        var create = Svc.Create(Defs.ServiceName, bin);
-        if (!create.Ok)
-            throw new InvalidOperationException(
-                "创建采集服务失败：" + create.Output +
-                "。若提示服务已存在或已标记删除，通常是旧服务尚未完全停止，请重启系统后重试。");
-        Svc.SetDescription(Defs.ServiceName, Defs.ServiceDescription);
-        // 故障自恢复：采集端崩溃后 60 秒自动拉起，监控工具不该等人手动重启服务
-        Svc.Recover(Defs.ServiceName);
+        _transaction.Record("本次启动的采集服务", () =>
+        {
+            _canRestoreFiles = false;
+            Svc.StopConfirmed(name);
+            _canRestoreFiles = true;
+        });
+        Svc.StartRunning(name);
+        return name + (_hadService ? "（已保留服务注册，正在运行）" : "（自动启动，正在运行）");
+    }
 
-        var start = Svc.Start(Defs.ServiceName);
-        if (!start.Ok) throw new InvalidOperationException("采集服务启动失败：" + start.Output);
-        // 启动成功即返回；RUNNING 状态由主应用界面在线呈现（快照驱动），这里不轮询。
-        return Defs.ServiceName + "（自动启动）";
+    internal static bool MatchesServicePath(string commandLine, string expectedPath)
+    {
+        var value = Environment.ExpandEnvironmentVariables(commandLine).Trim();
+        if (value.Length > 1 && value[0] == '"' && value[^1] == '"') value = value[1..^1];
+        else if (value.Any(char.IsWhiteSpace)) return false; // 不保留带空格的未加引号启动路径
+        return string.Equals(value, expectedPath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void PrepareShortcuts(string work)
+    {
+        var exe = Path.Combine(InstallDir, Defs.AppExeName);
+        var setup = Path.Combine(InstallDir, Defs.SetupExeName);
+        var programs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "NetPeek");
+        var paths = new List<(string Live, string Target, string Description, string? Args)>
+        {
+            (Path.Combine(programs, "NetPeek.lnk"), exe, "NetPeek 网络流量监控", null),
+            (Path.Combine(programs, "卸载 NetPeek.lnk"), setup, "卸载 NetPeek", "--uninstall"),
+        };
+        if (DesktopShortcut)
+            paths.Add((Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NetPeek.lnk"),
+                exe, "NetPeek 网络流量监控", null));
+
+        _shortcuts = paths.Select((link, index) =>
+        {
+            var staged = Path.Combine(work, $"new-link-{index}.lnk");
+            var backup = InstallFile.Exists(link.Live, false) ? Path.Combine(work, $"old-link-{index}.lnk") : null;
+            if (backup is not null)
+            {
+                _transaction.TrackScratch(backup);
+                File.Copy(link.Live, backup);
+            }
+            _transaction.TrackScratch(staged);
+            CreateLnk(link.Target, staged, link.Description, link.Args, exe);
+            return (link.Live, staged, backup);
+        }).ToArray();
     }
 
     private string CreateShortcuts()
     {
-        var exe = Path.Combine(InstallDir, Defs.AppExeName);
-        var setup = Path.Combine(InstallDir, Defs.SetupExeName);
-
-        var programs = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.Programs), "NetPeek");
-        Directory.CreateDirectory(programs);
-        CreateLnk(exe, Path.Combine(programs, "NetPeek.lnk"), "NetPeek 网络流量监控", iconTarget: exe);
-        CreateLnk(setup, Path.Combine(programs, "卸载 NetPeek.lnk"), "卸载 NetPeek", args: "--uninstall", iconTarget: exe);
-
-        if (DesktopShortcut)
+        foreach (var (live, staged, backup) in _shortcuts)
         {
-            CreateLnk(exe,
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NetPeek.lnk"),
-                "NetPeek 网络流量监控", iconTarget: exe);
+            var parent = Path.GetDirectoryName(live)!;
+            if (!Directory.Exists(parent))
+            {
+                Directory.CreateDirectory(parent);
+                _transaction.Record("新快捷方式目录", () => DeleteEmptyDirectory(parent));
+            }
+            InstallShortcut.CopyOver(staged, live);
+            _transaction.Record("快捷方式", () =>
+            {
+                if (backup is null) File.Delete(live);
+                else InstallShortcut.CopyOver(backup, live);
+            });
         }
         return DesktopShortcut ? "开始菜单 + 桌面" : "开始菜单";
     }
 
+    private static void DeleteEmptyDirectory(string path)
+    {
+        if (Directory.Exists(path) && !Directory.EnumerateFileSystemEntries(path).Any()) Directory.Delete(path);
+    }
+
+    private static readonly string[] UninstallValueNames =
+    ["DisplayName", "DisplayVersion", "DisplayIcon", "InstallLocation", Defs.InstallVolumeValue, "UninstallString", "QuietUninstallString", "Publisher", "NoModify", "NoRepair", "EstimatedSize"];
+
+    private static void CheckRegisteredVolume()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(Defs.UninstallKeyPath);
+        if (key?.GetValue(Defs.InstallVolumeValue, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not { } value)
+            return;
+        var expected = InstallVolume.ParseRegisteredId(value);
+        if (key.GetValue("InstallLocation", null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string location)
+            throw new IOException("卸载登记缺少有效的安装目录，不覆盖原登记。");
+        InstallVolume.RequireIdentity(ValidateDir(UninstallFiles.LocalPath(location)), expected, InstallVolume.Resolve);
+    }
+
     private string WriteUninstallKey()
     {
+        CheckRegisteredVolume();
+        CheckBeforeSwitch();
         var setup = Path.Combine(InstallDir, Defs.SetupExeName);
         var exe = Path.Combine(InstallDir, Defs.AppExeName);
         using var key = Registry.LocalMachine.CreateSubKey(Defs.UninstallKeyPath, writable: true);
+        _transaction.Record("卸载登记", _uninstall!.Restore);
         key.SetValue("DisplayName", "NetPeek");
         key.SetValue("DisplayVersion", VersionText());
         key.SetValue("DisplayIcon", exe + ",0");
         key.SetValue("InstallLocation", InstallDir);
+        key.SetValue(Defs.InstallVolumeValue, _volumeId.ToString("D"), RegistryValueKind.String);
         key.SetValue("UninstallString", "\"" + setup + "\" --uninstall");
         key.SetValue("QuietUninstallString", "\"" + setup + "\" --uninstall --silent");
         key.SetValue("Publisher", Defs.Publisher);
@@ -285,28 +411,18 @@ internal sealed class InstallFlow
             throw new InvalidOperationException(
                 "当前安装器是未打包的构建产物，装出去的卸载器将无法运行。请改用 scripts/build-installer.ps1 产出的 dist\\NetPeek.Setup.exe 运行安装。");
 
-        if (dir.StartsWith(@"\\", StringComparison.Ordinal))
-            throw new InvalidOperationException("不能安装到网络位置，请选择本机磁盘上的目录。");
-
-        var drive = new DriveInfo(Path.GetPathRoot(dir)!);
-        if (!drive.IsReady)
-            throw new InvalidOperationException($"磁盘 {drive.Name} 当前不可用，请换一个目录。");
-        if (drive.DriveType is DriveType.Network or DriveType.CDRom)
-            throw new InvalidOperationException("不能安装到网络驱动器或光驱，请选择本机磁盘上的目录。");
-
-        // 采集服务以 SYSTEM 运行，安装目录必须能收紧 ACL；FAT32/exFAT 没有 ACL，
-        // 装上去等于任何用户都能替换 SYSTEM 要执行的 EXE。
-        if (!string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(drive.DriveFormat, "ReFS", StringComparison.OrdinalIgnoreCase))
+        var volume = InstallVolume.Query(dir);
+        CheckRegisteredVolume();
+        var need = RequiredSpace(dir);
+        if (volume.AvailableBytes < need)
             throw new InvalidOperationException(
-                $"磁盘 {drive.Name} 是 {drive.DriveFormat} 格式，不支持访问权限控制，采集服务不能装在这里。请选择 NTFS 磁盘上的目录。");
-
-        // 留 16MB 余量：WebView2 引导器（~2MB）也落在安装目录
-        var need = RequiredBytes() + 16L * 1024 * 1024;
-        if (drive.AvailableFreeSpace < need)
-            throw new InvalidOperationException(
-                $"磁盘 {drive.Name} 空间不足：需要约 {FormatSize(need)}，可用 {FormatSize(drive.AvailableFreeSpace)}。");
+                $"卷 {volume.Root} 空间不足：需要约 {FormatSize(need)}，可用 {FormatSize(volume.AvailableBytes)}。");
     }
+
+    public static long RequiredSpace(string dir) => checked(RequiredBytes() + 16L * 1024 * 1024
+        + InstallFile.Measure(Path.Combine(dir, Defs.AppExeName), false)
+        + InstallFile.Measure(Path.Combine(dir, Defs.CollectorRelDir), true)
+        + InstallFile.Measure(Path.Combine(dir, Defs.SetupExeName), false));
 
     public static string FormatSize(long bytes) =>
         bytes >= 1024L * 1024 * 1024
@@ -411,7 +527,15 @@ internal sealed class InstallFlow
     /// 用于让 LocalSystem 服务的 EXE 目录不可被普通用户写入，杜绝 EXE 替换 / DLL 劫持提权。
     private static void HardenDirAcl(string dir)
     {
-        var info = new DirectoryInfo(dir);
+        try { new DirectoryInfo(dir).SetAccessControl(InstallDirSecurity()); }
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or IOException or PrivilegeNotHeldException)
+        {
+            throw new InvalidOperationException("无法设置安装目录的访问权限（" + dir + "）。请选择本机 NTFS 或 ReFS 磁盘上的目录。", ex);
+        }
+    }
+
+    private static DirectorySecurity InstallDirSecurity(bool allowUsers = true)
+    {
         var sec = new DirectorySecurity();
 
         // 断继承、不保留继承来的规则：从一张干净的 ACL 重建，避免父目录的宽松授权残留。
@@ -425,9 +549,10 @@ internal sealed class InstallFlow
         sec.AddAccessRule(new FileSystemAccessRule(
             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
             FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
-        sec.AddAccessRule(new FileSystemAccessRule(
-            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
-            FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
+        if (allowUsers)
+            sec.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
 
         // Owner 显式改掉：否则若目标目录是被普通用户预先创建/占有的（非默认安装位置），
         // 原所有者会保留隐式的 READ_CONTROL/WRITE_DAC，加固后仍能改回 DACL 给自己授写、
@@ -442,7 +567,7 @@ internal sealed class InstallFlow
         var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         sec.SetOwner(admins);
         sec.SetGroup(admins);
-        info.SetAccessControl(sec);
+        return sec;
     }
 
     private static void CreateLnk(string target, string lnkPath, string desc, string? args = null, string? iconTarget = null)
@@ -473,65 +598,6 @@ internal sealed class InstallFlow
         }
     }
 
-    /// 安装失败补偿清理（自研安装器没有 MSI 的事务回滚，做「尽力清到可重装」）：
-    /// 服务停删（防半成品 binPath 反复崩溃启动）、卸载键、快捷方式都回退；
-    /// 程序文件**保留**——覆盖安装场景删文件会毁掉旧版残留，重装直接覆盖即可。
-    /// 各动作独立 try：任何一步失败都记录后继续，不让补偿自身抛异常。
-    ///
-    /// 已知局限（无法完美解决）：补偿分不清「本次新建的」和「旧版原有的」。
-    /// 快捷方式按本次具体文件名逐个删、目录空了才删，旧版组里其他内容尽量保住；
-    /// 卸载键没有旧值可恢复，维持整树删除 —— 半写的键比缺失更糟，重装即恢复。
-    public void Compensate(int failedStepIndex, List<string> log)
-    {
-        void Try(string what, Action act)
-        {
-            try { act(); log.Add("已回退：" + what); }
-            catch (Exception ex) { log.Add($"回退失败（{what}）：{ex.Message}"); }
-        }
-
-        for (var i = failedStepIndex; i >= 0; i--)
-        {
-            switch (i)
-            {
-                case 5: // 登记卸载信息
-                    Try("卸载登记", () =>
-                        Registry.LocalMachine.DeleteSubKeyTree(Defs.UninstallKeyPath, throwOnMissingSubKey: false));
-                    break;
-                case 4: // 创建快捷方式
-                    Try("快捷方式", () =>
-                    {
-                        var programs = Path.Combine(
-                            Environment.GetFolderPath(Environment.SpecialFolder.Programs), "NetPeek");
-                        // 只删本次安装会写的两枚 lnk，不递归删整个目录：
-                        // 覆盖安装失败时目录里可能还有旧版快捷方式，整删等于把旧版的
-                        // 开始菜单入口一并带走。目录空了才收掉空壳。
-                        if (Directory.Exists(programs))
-                        {
-                            foreach (var lnk in new[] { "NetPeek.lnk", "卸载 NetPeek.lnk" })
-                            {
-                                var p = Path.Combine(programs, lnk);
-                                if (File.Exists(p)) File.Delete(p);
-                            }
-                            if (!Directory.EnumerateFileSystemEntries(programs).Any())
-                                Directory.Delete(programs);
-                        }
-                        var desktop = Path.Combine(
-                            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NetPeek.lnk");
-                        if (File.Exists(desktop)) File.Delete(desktop);
-                    });
-                    break;
-                case 3: // 安装并启动采集服务
-                    Try("采集服务", () =>
-                    {
-                        if (!Svc.Exists(Defs.ServiceName)) return;
-                        Svc.Stop(Defs.ServiceName);
-                        Svc.Delete(Defs.ServiceName);
-                    });
-                    break;
-            }
-        }
-        log.Add("程序文件保留在 " + InstallDir + "（重装可直接覆盖，或手动删除）");
-    }
 }
 
 /// WebView2 运行时的检测与静默安装，全部按微软官方文档落地。
@@ -560,11 +626,11 @@ internal static class WebView2Runtime
         return null;
     }
 
-    public static void InstallViaBootstrapper(string workDir)
+    public const string BootstrapperName = "MicrosoftEdgeWebview2Setup.exe";
+
+    public static void InstallViaBootstrapper(string bootstrapper)
     {
-        // 落到受保护目录（安装目录，ACL 已收紧到「普通用户不可写」）而不是 %TEMP%，
-        // 断掉「提权进程从世界可写目录旁路加载恶意 DLL」的路径。
-        var bootstrapper = Path.Combine(workDir, "MicrosoftEdgeWebview2Setup.exe");
+        // 落到受保护目录而不是 %TEMP%，避免提权进程旁路加载来自可写目录的 DLL。
         try
         {
             using (var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMinutes(3) })

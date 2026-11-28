@@ -12,6 +12,14 @@ section('escapeHtml');
 eq(C.escapeHtml('<b>&"x"</b>'), '&lt;b&gt;&amp;&quot;x&quot;&lt;/b&gt;', '五类字符全转义');
 eq(C.escapeHtml(7), '7', '非字符串先转成串');
 
+section('bytesPerSecond 按采样时长换算并兼容旧帧');
+eq(C.bytesPerSecond(2500, 2500), 1000, '长帧换算成字节/秒');
+eq(C.bytesPerSecond(2500, 500), 5000, '短帧换算成字节/秒');
+for (const ms of [undefined, 0, -1, 1.5, '2500', Infinity, 2 ** 53]) {
+  eq(C.bytesPerSecond(2500, ms), 2500, `缺失或非法时长 ${ms} 按一秒读取`);
+}
+eq(C.bytesPerSecond(undefined, 2500), 0, '缺失字节字段读作零');
+
 section('debounce 合并连续调用');
 {
   let calls = 0;

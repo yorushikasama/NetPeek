@@ -72,6 +72,10 @@ public sealed class TrafficSnapshot
     /// <summary>采集时间戳（Unix 毫秒）。</summary>
     public long TimestampUnixMs { get; set; }
 
+    /// <summary>本帧字节增量的实际采样时长（单调时钟，毫秒）。
+    /// 首帧、未计时的独立快照以及旧协议均按标称间隔读取；字节字段始终是原始增量。</summary>
+    public long SampleDurationMs { get; set; } = IpcConstants.SnapshotIntervalMs;
+
     /// <summary>本周期所有进程的下载字节合计。</summary>
     public ulong TotalDownloadBytes { get; set; }
 

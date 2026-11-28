@@ -44,7 +44,7 @@ function makeClock() {
   };
 }
 
-async function fixture(kind) {
+async function fixture(kind, extra = {}) {
   const document = makeEventDocument(readUi(kind === 'main' ? 'index.html' : 'mini.html'));
   const events = Object.assign(new EventTarget(), { ownerDocument: document });
   const listeners = new Map(), resized = new Set(), stored = new Map();
@@ -93,6 +93,7 @@ async function fixture(kind) {
       bars: (canvas, options) => { drawings.push({ canvas: canvas.id, options }); return { indexAt: () => -1 }; },
       axisRate: (value) => String(value), axisBytes: (value) => String(value), cssVar: (name) => name,
     },
+    ...extra,
     __TAURI__: {
       core: { async invoke(command, args = {}) {
         calls.push({ command, args });
@@ -139,6 +140,26 @@ async function fixture(kind) {
     eq(t.chart()?.axesOnly, true, '启动首绘没有伪造实时数据');
   }
   return t;
+}
+
+section('迷你窗启动：实时主题优先于迟到的配置');
+{
+  let finishLoad;
+  const applied = [];
+  const t = await fixture('mini', {
+    NetPeekTheme: {
+      initTheme: () => new Promise((resolve) => { finishLoad = resolve; }),
+      resolveSkin: () => ({ tokens: { bg: '#111111' }, background: '' }),
+      isLightSkin: () => false,
+      applyTokens: (tokens) => applied.push(tokens.bg),
+      lensOf: () => ({}), lensFilter: () => 'saturate(1)',
+    },
+  });
+  await t.emit('theme-changed', { tokens: { bg: '#222222' } });
+  ok(t.document.documentElement.classList.contains('theme-ready'), '广播直接放行首绘');
+  finishLoad({ state: {} });
+  await settle(t);
+  eq(applied.join(','), '#222222', '旧配置不能覆盖已经生效的实时主题');
 }
 
 async function settle(t) {
@@ -241,7 +262,8 @@ function mainFrame(t, snap, rates) {
   eq(t.chart()?.axesOnly === true, false, '有数据后才恢复带宽曲线');
   eq(t.chart()?.series?.[0].values.at(-1), snap.TotalDownloadBytes, '下载曲线尾部来自本帧');
   eq(t.chart()?.series?.[1].values.at(-1), snap.TotalUploadBytes, '上传曲线尾部来自本帧');
-  eq(t.chart()?.dashFrom, paused ? t.chart().series[0].values.length - 1 : -1, '暂停虚线与恢复实线正确');
+  eq(t.chart()?.times.at(-1), snap.TimestampUnixMs, '实时图以本帧时间为右端');
+  eq(t.chart()?.pausedAt, paused ? snap.TimestampUnixMs : null, '传入暂停首帧时间，恢复后清除');
 }
 
 function miniOffline(t, label) {
@@ -354,6 +376,41 @@ for (const previous of ['ok', 'paused']) {
   eq(t.el('rows').children[0].procData.UploadBytes, 7.5e6, '进程行也使用新帧而非旧缓存');
 }
 
+section('实时图：非等距采样、进程缺帧与暂停窗口滚动');
+{
+  const t = await fixture('main');
+  const procChart = () => t.drawings.filter((d) => d.canvas === 'inspLiveChart').at(-1)?.options;
+  async function frame(n, offset, status, members = [0, 1]) {
+    const snap = snapshot(n, status, { TimestampUnixMs: NOW + offset });
+    snap.Processes[1].Name = snap.Processes[0].Name;
+    snap.Processes = members.map((i) => snap.Processes[i]);
+    await t.emit('snapshot', snap);
+  }
+  await frame(1, 0, 'ok', [0]);
+  await frame(2, 500, 'ok', [1]);
+  await frame(3, 3400, 'paused');
+  await frame(4, 13700, 'paused');
+  const offsets = (chart) => chart.times.map((time) => time - NOW).join(',');
+  eq(offsets(t.chart()), '0,500,3400,13700', '总带宽保留不等距的毫秒时间戳');
+  eq(t.chart().pausedAt, NOW + 3400, '虚线一直从第一帧暂停时刻起算');
+  await click(t, t.el('rows').querySelector(`tr[data-key="pid:42:${NOW - 30_000}"]`));
+  eq(offsets(procChart()), offsets(t.chart()), '进程图与总带宽图共用时间轴');
+  eq(JSON.stringify(procChart().series[0].values), '[750000,null,0,0]', '进程缺帧留空，暂停的零值仍是有效样本');
+  await click(t, t.el('viewToggle').querySelector('[data-view="app"]'));
+  await click(t, t.el('rows').children[0]);
+  eq(JSON.stringify(procChart().series[0].values), '[750000,500000,0,0]', '应用只累加同一时刻的成员速率');
+  eq(procChart().pausedAt, NOW + 3400, '应用虚线起点与总带宽一致');
+
+  await frame(5, 63400, 'paused');
+  eq(offsets(t.chart()), '3400,13700,63400', '只保留实际 60 秒内的帧，含左边界');
+  await frame(6, 63401, 'paused');
+  eq(offsets(procChart()), '13700,63400,63401', '时间窗滚动后，应用图也去掉过期帧');
+  eq(procChart().pausedAt, NOW + 3400, '暂停首帧滑出时间窗后，暂停时刻不漂移');
+  await frame(7, 64100, 'ok');
+  eq(t.chart().pausedAt, null, '恢复后总带宽清除暂停时刻');
+  eq(procChart().pausedAt, null, '恢复后应用图清除暂停时刻');
+}
+
 section('主窗：正常隐藏继续缓存、采样、记账和收图标，恢复只补画而不重复记账');
 {
   const t = await fixture('main');
@@ -455,6 +512,40 @@ section('主窗：宿主隐藏停止重绘，双信号门控与恢复补画');
 // 迷你窗口：断线、等待新帧及两路显隐缓存。
 async function miniVisibility(t, visible, label = 'mini') {
   await t.emit('win-visibility', { label, visible });
+}
+
+section('长帧：主窗和迷你窗显示实际速率，累计仍是原始字节');
+{
+  const snap = snapshot(5, 'ok', { SampleDurationMs: 2500 });
+  snap.Processes[0].RetransmitBytes = 625_000;
+  snap.Processes[0].RetransmitTotal = 2_000_000;
+  const main = await fixture('main');
+  await main.emit('snapshot', snap);
+  eq(mainRates(main), '2.00|MB/s|4.00|MB/s', '顶栏按 2.5 秒换算');
+  eq(main.chart()?.series[0].values.at(-1), 2_000_000, '下载曲线保存字节/秒');
+  eq(main.chart()?.series[1].values.at(-1), 4_000_000, '上传曲线保存字节/秒');
+  eq(main.el('todayTotal').textContent.replace(/\s/g, ''), '15.0MB', '今日累计仍记 15 MB 原始字节');
+  eq(main.ctx.NetPeekLive.lastSnapshot().TotalDownloadBytes, 5_000_000, '快照原始字节不变');
+
+  const browser = main.el('rows').querySelector('tr[data-key="pid:42:' + (NOW - 30_000) + '"]');
+  eq(browser.querySelector('.td-rate.down').textContent.replace(/\s/g, ''), '1.50MB/s', '进程表按帧时长换算');
+  await click(main, browser);
+  ok(main.el('inspLiveDown').textContent.includes('1.50 MB/s'), '检查栏显示进程下载速率');
+  ok(main.el('inspMeta').textContent.includes('重传 250.0 KB/s'), '检查栏重传也按帧时长换算');
+  eq(main.el('inspDownTotal').textContent.replace(/\s/g, ''), '50.0MB', '会话累计保留原值');
+  const procChart = main.drawings.filter((d) => d.canvas === 'inspLiveChart').at(-1)?.options;
+  eq(procChart?.series[0].values.at(-1), 1_500_000, '进程曲线保存字节/秒');
+
+  const mini = await fixture('mini');
+  await miniVisibility(mini, true);
+  await mini.emit('snapshot', snap);
+  miniFrame(mini, snap, '2.00|MB/s|4.00|MB/s|2.00|MB/s|4.00|MB/s');
+  const longFrameLevel = mini.el('orb').style.getPropertyValue('--level');
+  const row = mini.el('panelList').children.find((r) => r.querySelector('.pname').textContent === 'browser.exe');
+  eq(row.querySelector('.prate.is-down').textContent.trim(), '1.50 MB/s', '迷你应用列表按帧时长换算');
+  await mini.emit('snapshot', snapshot(2));
+  miniFrame(mini, snap, '2.00|MB/s|4.00|MB/s|2.00|MB/s|4.00|MB/s');
+  eq(longFrameLevel, mini.el('orb').style.getPropertyValue('--level'), '同速的长帧与旧帧水位一致');
 }
 
 async function redrawMini(t) {

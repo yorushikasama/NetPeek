@@ -46,22 +46,15 @@ const MAX_PENDING_MINUTES: usize = 120;
 const HOUR: i64 = 3600;
 const WEEK: i64 = 7 * 86400;
 
-/// 单进程单帧增量的上限（字节）。一帧 = 1 秒（IpcConstants::SnapshotIntervalMs），
-/// 所以这个值就是「该进程这一秒最多能走多少」的物理上界。
-///
-/// 为什么要设这条（2026-09-21，在用户库里查到 2.32 GB 被记到一个分钟上）：
-/// 采集服务重启后第一帧读到的是**停机期间累积的全部增量**，那一帧带着「现在」的
-/// 时间戳落库，整段停机流量就被记到重启那一分钟。这类帧的增量不是「一秒的量」，
-/// 而是「几十分钟的量」，与本常量差着三个数量级。
-///
-/// 阈值取 1 GiB/s：实测本机正常峰值是单进程单分钟 160 MB（≈2.7 MB/s 持续），
-/// 异常帧单进程 631 MB/分钟（≈10.5 MB/s），两者都远在阈值之下 ——
-/// 也就是说这条**不会误伤任何真实流量**（本机网卡也跑不到 1 GiB/s），
-/// 只在「帧增量明显不是一秒的量」时才拦。
-///
-/// 拦下来是丢弃而不是钳到阈值：钳位会把一段来路不明的量伪装成一次合法的突发，
-/// 那比丢掉更糟 —— 丢掉至少是诚实的缺失，钳位是编造。
-const MAX_FRAME_DELTA_BYTES: i64 = 1_000_000_000;
+/// 单进程每个方向允许的最高平均速率（字节/秒）。该值是旧 1 秒帧的字节上限；
+/// 长帧按实测时长放宽，但入库仍记原始字节。超额的方向丢弃，不钳位。
+const MAX_DELTA_BYTES_PER_SECOND: i64 = 1_000_000_000;
+
+fn frame_delta_limit(snap: &Value) -> i64 {
+    // 帧时长由管道输入，最多认可一小时的积压，防止异常时长使历史防线失效。
+    let duration_ms = crate::pipe::sample_duration_ms(snap).min(HOUR as u64 * 1_000) as i64;
+    MAX_DELTA_BYTES_PER_SECOND * duration_ms / 1_000
+}
 
 /// 建表 SQL。init() 用于真实库；单测用同一份 SQL 在内存库上建表，
 /// 保证测试与生产的表结构永不漂移。
@@ -325,12 +318,12 @@ pub fn flush_on_exit(state: &Arc<HistoryState>) {
     flush_due(state, due);
 }
 
-/// 把一帧快照的「本秒增量」累加进当前分钟桶；pipe.rs 每帧调用。
+/// 把一帧快照的原始字节增量累加进当前分钟桶；pipe.rs 每帧调用。
 pub fn record(state: &Arc<HistoryState>, snap: &Value) {
     if snap.get("Status").and_then(Value::as_str) != Some("ok") {
         return; // 暂停 / 异常期间速率为 0，无增量可记
     }
-    // 本帧被判定为「增量不是一秒的量」而丢弃的进程数，帧末统一留痕（见下）。
+    let delta_limit = frame_delta_limit(snap);
     let mut dropped_frame_procs = 0usize;
     let now = now_secs();
     let ts = snap
@@ -378,20 +371,13 @@ pub fn record(state: &Arc<HistoryState>, snap: &Value) {
             // 靠上面那个 Status 检查拦不住 —— 但它的每个增量都是 0，到这里被跳过。
             continue;
         }
-        // 单帧增量过大 = 这一帧装的不是「一秒的量」（停机期间累积的存量、
-        // 或采集端基线逻辑失效）。丢弃并留痕，理由见 MAX_FRAME_DELTA_BYTES。
-        // 这里只挡超额的那一项，另一项（通常是正常量级）照记 ——
-        // 把整行丢掉会连正常的那一半一起损失。
-        let (down, up) = (
-            if down > MAX_FRAME_DELTA_BYTES {
-                0
-            } else {
-                down
-            },
-            if up > MAX_FRAME_DELTA_BYTES { 0 } else { up },
-        );
-        if down <= 0 && up <= 0 {
+        // 只丢弃超过本帧时长所允许上限的方向，另一方向的原始字节照记。
+        if down > delta_limit || up > delta_limit {
             dropped_frame_procs += 1;
+        }
+        let down = if down > delta_limit { 0 } else { down };
+        let up = if up > delta_limit { 0 } else { up };
+        if down == 0 && up == 0 {
             continue;
         }
         // 启动时间（unix 毫秒）转秒，与 pid 组成身份键，区分同一分钟内被复用的 PID。
@@ -406,6 +392,14 @@ pub fn record(state: &Arc<HistoryState>, snap: &Value) {
             .unwrap_or("")
             .to_string();
         frame.push(((pid, start_ts), (name, down, up)));
+    }
+    if dropped_frame_procs > 0 {
+        log_error(
+            state,
+            &format!(
+                "丢弃 {dropped_frame_procs} 个进程的超额方向增量：本帧上限 {delta_limit} 字节/方向，疑似含停机期间累积的存量"
+            ),
+        );
     }
     if frame.is_empty() {
         return;
@@ -426,19 +420,6 @@ pub fn record(state: &Arc<HistoryState>, snap: &Value) {
                 }
             })
             .or_insert((name, down, up));
-    }
-    drop(pending);
-
-    // 丢帧留痕。写进库那一刻就没法分辨「这行是正常的还是被钳过的」，
-    // 所以必须在这里说一声 —— 事后对不上账时能查到是这里丢的，而不是去怀疑采集。
-    // 频率上它只在异常时出现（正常帧不会有任何进程越过 MAX_FRAME_DELTA_BYTES）。
-    if dropped_frame_procs > 0 {
-        log_error(
-            state,
-            &format!(
-                "丢弃 {dropped_frame_procs} 个进程的本帧增量：单帧超过 {MAX_FRAME_DELTA_BYTES} 字节，疑似含停机期间累积的存量"
-            ),
-        );
     }
 }
 
@@ -615,13 +596,46 @@ pub fn history_stats(app: AppHandle) -> Result<String, String> {
     .map_err(|e| format!("历史概览序列化失败: {e}"))
 }
 
-/// 任意时间区间的聚合查询：按桶（秒）分组。bucket 取值：
-/// 3600 = 本地整点（同下一条的理由：`(ts/3600)*3600` 是 UTC 整点，
-/// 只在整小时偏移的时区里碰巧等于本地整点，半小时偏移的时区会整体偏半小时）、
-/// 604800 = 7 天、0 = 本地日（按本地零点分组，跨夏令时也对）。
-/// anchor 只对周桶有意义：UTC 周（(ts/604800)*604800，1970 周四对齐）在
-/// 非 UTC 时区下会从周四 08:00 这种边界开始，标签对不上用户预期的周一；
-/// 前端把区间起点的「本地周一零点」算好传进来，SQL 以它为锚做整周对齐。
+/// 小时槽边界由前端按本地时区生成；SQLite 只比较 Unix 秒，不再解释本地时区。
+fn query_hour_buckets(
+    conn: &Connection,
+    start: i64,
+    end: i64,
+    hour_starts: &[i64],
+) -> Result<Vec<RangeRow>, String> {
+    let covers_start = hour_starts.first().is_some_and(|first| *first <= start);
+    let ends_before_end = hour_starts.last().is_some_and(|last| *last < end);
+    if start >= end
+        || !covers_start
+        || !ends_before_end
+        || hour_starts.len() > 240
+        || hour_starts.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err("小时槽位边界无效".into());
+    }
+    // 第一槽可能早于查询起点。最后一槽以查询上界结束；相邻槽不共享边界行。
+    // 分组和索引范围查询在同一 SQL 语句中完成，读到的是同一个库快照。
+    let query = || -> rusqlite::Result<Vec<_>> {
+        let mut stmt = conn.prepare(
+            "WITH slots AS (
+                 SELECT value AS first, lead(value, 1, ?2) OVER (ORDER BY key) AS next
+                 FROM json_each(?3)
+             )
+             SELECT slots.first, m.name, SUM(m.down), SUM(m.up)
+             FROM slots CROSS JOIN minute_stats AS m
+             WHERE m.ts >= max(?1, slots.first) AND m.ts < slots.next
+             GROUP BY slots.first, m.name ORDER BY slots.first",
+        )?;
+        let rows = stmt.query_map(
+            params![start, end, serde_json::json!(hour_starts).to_string()],
+            range_row,
+        )?;
+        rows.collect()
+    };
+    query().map_err(|e| format!("查询小时聚合失败: {e}"))
+}
+
+/// 日桶（bucket=0）按本地日期分组，周桶以传入的本地周一起点为锚。
 /// SQL 抽成独立函数供单测直接打内存库。
 fn query_range_buckets(
     conn: &Connection,
@@ -630,16 +644,7 @@ fn query_range_buckets(
     bucket: i64,
     anchor: i64,
 ) -> rusqlite::Result<Vec<RangeRow>> {
-    let sql = if bucket == HOUR {
-        // 本地整点桶：先取「当天已走过的本地秒数」（见下面日桶那条注释的推导），
-        // 再对 3600 取模得到「本小时已走过的秒数」，减掉就是本地整点。
-        // 不能用 (ts/3600)*3600：那是 UTC 整点，UTC+8 下碰巧相等，
-        // 但 UTC+5:30 这类时区会整体偏半小时，前端按本地小时排的骨架就一格都填不上。
-        "SELECT ts - (CAST(strftime('%s', ts, 'unixepoch', 'localtime') AS INTEGER) % 3600) AS bts,
-                name, SUM(down) AS down, SUM(up) AS up
-         FROM minute_stats WHERE ts >= ?1 AND ts < ?2
-         GROUP BY bts, name ORDER BY bts"
-    } else if bucket == WEEK {
+    let sql = if bucket == WEEK {
         // 以锚点做整周对齐。难点是 SQLite 的整数除法与 % 都是**向零**截断，
         // 不是 floor：直接写 ((ts - ?3)/604800)*604800 会让锚点之前那一周的行
         //（ts - ?3 ∈ [-604799, -1]）算出 0 而被归进锚点桶 —— 与 floor 正好相反，
@@ -655,37 +660,36 @@ fn query_range_buckets(
          FROM minute_stats WHERE ts >= ?1 AND ts < ?2
          GROUP BY bts, name ORDER BY bts"
     } else {
-        // 本地日桶：ts 减去「当天已走过的本地秒数」，得到本地零点（unix 秒）。
-        // 不能写成 strftime('%s', ts, 'unixepoch', 'localtime', 'start of day')——
-        // 那条链会先把 ts 转成 UTC 日期再截到 UTC 零点，结果整体偏出本地时区差
-        // （UTC+8 下偏 8 小时），和前端 localMidnight 的键对不上，日桶数据会
-        // 被前端 buildBuckets 的补零骨架全部丢掉（合计 0、图空、排行却有数）。
-        "SELECT ts - (CAST(strftime('%s', ts, 'unixepoch', 'localtime') AS INTEGER) % 86400) AS bts,
-                name, SUM(down) AS down, SUM(up) AS up
-         FROM minute_stats WHERE ts >= ?1 AND ts < ?2
-         GROUP BY bts, name ORDER BY bts"
+        // 先用本地日期合桶，再把零点转回 UTC。当天的 UTC 偏移可能随夏令时变化，
+        // 不能用采样时刻减去墙钟上已经走过的秒数来推算当天的零点。
+        "SELECT unixepoch(day, 'utc') AS bts, name, SUM(down) AS down, SUM(up) AS up
+         FROM (
+             SELECT date(ts, 'unixepoch', 'localtime') AS day, name, down, up
+             FROM minute_stats WHERE ts >= ?1 AND ts < ?2
+         ) GROUP BY day, name ORDER BY bts"
     };
     let mut stmt = conn.prepare(sql)?;
     // 只有周桶 SQL 引用 ?3（锚点），其他桶多绑参数会触发 SQLITE_RANGE
-    let map_row = |r: &rusqlite::Row| -> rusqlite::Result<RangeRow> {
-        Ok(RangeRow {
-            ts: r.get(0)?,
-            name: r.get(1)?,
-            down: r.get(2)?,
-            up: r.get(3)?,
-        })
-    };
     let rows = if bucket == WEEK {
-        stmt.query_map(params![start, end, anchor], map_row)?
+        stmt.query_map(params![start, end, anchor], range_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
-        stmt.query_map(params![start, end], map_row)?
+        stmt.query_map(params![start, end], range_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     Ok(rows)
 }
 
-/// 区间聚合结果行。ts 为桶起点（本地日桶 = 本地零点）。
+fn range_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RangeRow> {
+    Ok(RangeRow {
+        ts: r.get(0)?,
+        name: r.get(1)?,
+        down: r.get(2)?,
+        up: r.get(3)?,
+    })
+}
+
+/// 区间聚合结果行。ts 为桶起点（小时桶 = 前端传入的槽起点，本地日桶 = 本地零点）。
 #[derive(serde::Serialize)]
 pub struct RangeRow {
     ts: i64,
@@ -696,9 +700,8 @@ pub struct RangeRow {
 
 /// 任意时间区间的聚合查询：历史屏「自定义区间 ≤ 3 天」那一档的数据源
 /// （前端 planQuery 判粒度，bucket 传 3600）。
-/// 与 history_daily / history_range_days（按本地日聚合、给日柱图用）不同，
-/// 这条支持小时粒度 —— 所以它返回的是 `ts` 数值键，由前端换算成本地小时串。
-/// anchor = 周桶锚点（区间起点所在周的本地周一零点），非周桶传 0 即可。
+/// 小时档传 `bucket=3600` 和前端计算的 `hour_starts`，区间为 `[start, end)`。
+/// `anchor` 只用于周桶，小时边界列表不影响日桶或周桶。
 #[tauri::command]
 pub fn history_range(
     app: AppHandle,
@@ -706,14 +709,19 @@ pub fn history_range(
     end: i64,
     bucket: i64,
     anchor: i64,
+    hour_starts: Option<Vec<i64>>,
 ) -> Result<String, String> {
     // 走 open_db 而不是自己开连接：建表兜底（SCHEMA_SQL）只写在 open_db 里，
     // 漏了它这条命令就成了唯一一条会撞「no such table: minute_stats」的读路径 ——
     // 落在后台 init 建好 schema 前的竞态窗口里时，前端把错误 catch 成空数组，
     // 历史屏整片空白且与「真的没流量」无法区分。
     let (conn, _path) = open_db(&app)?;
-    let rows = query_range_buckets(&conn, start, end, bucket, anchor)
-        .map_err(|e| format!("查询区间聚合失败: {e}"))?;
+    let rows = if bucket == HOUR {
+        query_hour_buckets(&conn, start, end, hour_starts.as_deref().unwrap_or(&[]))?
+    } else {
+        query_range_buckets(&conn, start, end, bucket, anchor)
+            .map_err(|e| format!("查询区间聚合失败: {e}"))?
+    };
     serde_json::to_string(&rows).map_err(|e| format!("区间聚合序列化失败: {e}"))
 }
 
@@ -1024,7 +1032,7 @@ mod tests {
             "Processes": [
                 // 越界：这一帧装了远超一秒的量（停机期间累积的存量）
                 {"Pid": 1, "StartTimeUnixMs": 1000, "Name": "big.exe",
-                 "DownloadBytes": MAX_FRAME_DELTA_BYTES + 1, "UploadBytes": 0},
+                 "DownloadBytes": MAX_DELTA_BYTES_PER_SECOND + 1, "UploadBytes": 0},
                 // 同帧的正常进程必须照记 —— 丢的是那一项，不是整帧
                 {"Pid": 2, "StartTimeUnixMs": 2000, "Name": "ok.exe",
                  "DownloadBytes": 1234, "UploadBytes": 7},
@@ -1053,13 +1061,48 @@ mod tests {
             "TimestampUnixMs": now_secs() * 1000,
             "Processes": [
                 {"Pid": 9, "StartTimeUnixMs": 500, "Name": "edge.exe",
-                 "DownloadBytes": MAX_FRAME_DELTA_BYTES, "UploadBytes": 0},
+                 "DownloadBytes": MAX_DELTA_BYTES_PER_SECOND, "UploadBytes": 0},
             ],
         });
         record(&state, &snap);
         let pending = state.pending.lock().unwrap();
         let bucket = pending.values().next().expect("应有分钟桶");
         assert!(bucket.contains_key(&(9, 0)), "等于上限应放行");
+    }
+
+    #[test]
+    fn record_uses_long_frame_duration_to_validate_each_direction_but_keeps_bytes() {
+        let state = HistoryState::new();
+        let snap = json!({
+            "Status": "ok",
+            "TimestampUnixMs": now_secs() * 1000,
+            "SampleDurationMs": 2_500,
+            "Processes": [{
+                "Pid": 1, "Name": "a.exe",
+                "DownloadBytes": 2_500_000_000_i64, "UploadBytes": 2_500_000_001_i64
+            }],
+        });
+        record(&state, &snap);
+        let pending = state.pending.lock().unwrap();
+        let bucket = pending.values().next().expect("长帧内正常下载量应该入桶");
+        let (_, down, up) = bucket.get(&(1, 0)).unwrap();
+        assert_eq!((*down, *up), (2_500_000_000, 0));
+    }
+
+    #[test]
+    fn frame_delta_limit_rejects_invalid_duration_and_bounds_excessive_duration() {
+        assert_eq!(
+            frame_delta_limit(&json!({"SampleDurationMs": 500})),
+            500_000_000
+        );
+        assert_eq!(
+            frame_delta_limit(&json!({"SampleDurationMs": -1})),
+            MAX_DELTA_BYTES_PER_SECOND
+        );
+        assert_eq!(
+            frame_delta_limit(&json!({"SampleDurationMs": HOUR * 10_000})),
+            MAX_DELTA_BYTES_PER_SECOND * HOUR
+        );
     }
 
     /// 落库线程只带走「已经结束」的分钟，当前分钟留在桶里继续累加 ——
@@ -1627,93 +1670,65 @@ mod range_tests {
     use rusqlite::params;
 
     #[test]
-    fn query_range_buckets_groups_by_hour() {
-        let state = HistoryState::new();
-        let conn = state.conn.lock().unwrap();
+    fn query_hour_buckets_uses_supplied_slots_and_exclusive_end() {
+        let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA_SQL).unwrap();
-
-        // 桶键是**本地**整点，不是 UTC 整点。(ts/3600)*3600 在 UTC+8 下碰巧相等，
-        // 拿它当期望值会把「本地对齐」这件事测成「UTC 对齐」—— 而半小时偏移的
-        // 时区里，前端按本地小时排的骨架会一格都填不上。所以按行为断言。
-        let base = 1_700_000_040; // 分钟对齐
-        for (ts, down, up) in [
-            (base, 10i64, 1i64),
-            (base + 60, 20, 2),
-            (base + 3660, 40, 4),
+        // 对应 Lord Howe 2026-04-05 的 01:00 +11:00、01:30 +10:30 和 02:00 +10:30。
+        // 全部用 UTC，不依赖 SQLite 宿主时区。查询只覆盖首尾槽的一部分。
+        let utc = |s: &str| -> i64 {
+            conn.query_row("SELECT unixepoch(?1)", [s], |r| r.get(0))
+                .unwrap()
+        };
+        let first = utc("2026-04-04 14:00:00");
+        let fold = first + HOUR;
+        let last = fold + HOUR / 2;
+        let start = first + 60;
+        let end = last + 60;
+        for (ts, pid, name, down) in [
+            (first, 1, "a.exe", 100), // 下界之前，排除
+            (start, 1, "a.exe", 10),
+            (fold - 60, 2, "a.exe", 20), // 同一应用的进程合并
+            (fold, 1, "a.exe", 40),
+            (fold, 2, "b.exe", 50),
+            (last, 1, "a.exe", 60),
+            (end, 1, "a.exe", 200), // 排他上界
         ] {
             conn.execute(
-                "INSERT INTO minute_stats (ts, pid, start_ts, name, down, up) VALUES (?1, 1, 0, 'a.exe', ?2, ?3)",
-                params![ts, down, up],
+                "INSERT INTO minute_stats (ts, pid, start_ts, name, down, up) VALUES (?1, ?2, 0, ?3, ?4, 1)",
+                params![ts, pid, name, down],
             )
             .unwrap();
         }
-
-        let rows = query_range_buckets(&conn, base - 60, base + 7200, HOUR, 0).unwrap();
-        assert!(!rows.is_empty());
+        let rows = query_hour_buckets(&conn, start, end, &[first, fold, last]).unwrap();
+        let actual: BTreeMap<_, _> = rows
+            .iter()
+            .map(|r| ((r.ts, r.name.as_str()), (r.down, r.up)))
+            .collect();
         assert_eq!(
-            rows.iter().map(|r| r.down).sum::<i64>(),
-            70,
-            "分桶后总量守恒"
+            actual,
+            BTreeMap::from([
+                ((first, "a.exe"), (30, 2)),
+                ((fold, "a.exe"), (40, 1)),
+                ((fold, "b.exe"), (50, 1)),
+                ((last, "a.exe"), (60, 1)),
+            ])
         );
-        for r in &rows {
-            let hms: String = conn
-                .query_row(
-                    "SELECT strftime('%M:%S', ?1, 'unixepoch', 'localtime')",
-                    params![r.ts],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(hms, "00:00", "小时桶键必须落在本地整点");
-        }
-
-        // 前两行同一小时、第三行在下一小时（是否跨越由本地时区决定，所以按
-        // 本地小时名自己判一次，而不是写死 2）。
-        let hour_of = |ts: i64| -> String {
-            conn.query_row(
-                "SELECT strftime('%Y-%m-%d %H', ?1, 'unixepoch', 'localtime')",
-                params![ts],
-                |row| row.get(0),
-            )
-            .unwrap()
-        };
-        if hour_of(base) == hour_of(base + 3660) {
-            assert_eq!(rows.len(), 1, "三行同属一个本地小时就只有一个桶");
-            assert_eq!(rows[0].down, 70);
-        } else {
-            assert_eq!(rows.len(), 2, "跨本地小时分成两个桶");
-            assert_eq!(rows[0].down, 30, "同一小时内的两行合并");
-            assert_eq!((rows[1].down, rows[1].up), (40, 4));
-        }
+        let rows = query_hour_buckets(&conn, start, fold, &[first]).unwrap();
+        assert_eq!(rows.len(), 1, "结束时刻恰在回拨点，不包括回拨后的槽");
+        assert_eq!((rows[0].ts, rows[0].down, rows[0].up), (first, 30, 2));
     }
 
     #[test]
-    fn query_range_buckets_filters_out_of_range() {
-        let state = HistoryState::new();
-        let conn = state.conn.lock().unwrap();
+    fn query_hour_buckets_rejects_invalid_boundaries() {
+        let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA_SQL).unwrap();
-        let base = 1_700_000_040;
-        for ts in [base - 3600, base, base + 3600] {
-            conn.execute(
-                "INSERT INTO minute_stats (ts, pid, start_ts, name, down, up) VALUES (?1, 1, 0, 'a.exe', 1, 0)",
-                params![ts],
-            )
-            .unwrap();
+        for slots in [&[][..], &[2], &[0, 0], &[0, 2, 1], &[0, 3]] {
+            assert_eq!(
+                query_hour_buckets(&conn, 1, 3, slots).err().as_deref(),
+                Some("小时槽位边界无效")
+            );
         }
-        // 左闭右开：只包含 [base, base+3600)
-        let rows = query_range_buckets(&conn, base, base + 3600, HOUR, 0).unwrap();
-        assert_eq!(rows.len(), 1);
-        let hms: String = conn
-            .query_row(
-                "SELECT strftime('%M:%S', ?1, 'unixepoch', 'localtime')",
-                params![rows[0].ts],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(hms, "00:00", "桶键落在本地整点");
-        assert!(
-            rows[0].ts <= base && base - rows[0].ts < HOUR,
-            "base 落在它的桶内"
-        );
+        assert!(query_hour_buckets(&conn, 1, 1, &[0]).is_err());
     }
 
     #[test]
@@ -1811,7 +1826,8 @@ mod range_tests {
             .iter()
             .map(|r| r.down)
             .sum();
-        let hour_sum: i64 = query_range_buckets(&conn, base, end, HOUR, 0)
+        let hour_starts: Vec<_> = (base..end).step_by(HOUR as usize).collect();
+        let hour_sum: i64 = query_hour_buckets(&conn, base, end, &hour_starts)
             .unwrap()
             .iter()
             .map(|r| r.down)
@@ -1824,6 +1840,43 @@ mod range_tests {
         assert_eq!(day_sum, total, "日桶总量");
         assert_eq!(hour_sum, total, "小时桶总量");
         assert_eq!(week_sum, total, "周桶总量");
+    }
+
+    #[test]
+    fn query_range_buckets_groups_dst_transition_days() {
+        // 用子进程固定 C 运行库时区，不改变其他并行用例的时区。
+        const CHILD: &str = "NETPEEK_DST_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", concat!(module_path!(), "::query_range_buckets_groups_dst_transition_days").split_once("::").unwrap().1])
+                .env(CHILD, "1")
+                .env("TZ", "EST5EDT")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        let utc = |s: &str| -> i64 {
+            conn.query_row("SELECT unixepoch(?1)", [s], |r| r.get(0)).unwrap()
+        };
+        for (midnight, before, after) in [
+            ("2026-03-08 05:00:00", "2026-03-08 06:30:00", "2026-03-08 08:30:00"),
+            ("2026-11-01 04:00:00", "2026-11-01 05:30:00", "2026-11-01 07:30:00"),
+        ] {
+            for ts in [utc(before), utc(after)] {
+                conn.execute(
+                    "INSERT INTO minute_stats (ts,pid,start_ts,name,down,up) VALUES (?1,1,0,'a.exe',10,1)",
+                    [ts],
+                ).unwrap();
+            }
+            let rows = query_range_buckets(&conn, utc(before), utc(after) + 60, 0, 0).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].ts, rows[0].down, rows[0].up), (utc(midnight), 20, 2));
+        }
     }
 
     #[test]

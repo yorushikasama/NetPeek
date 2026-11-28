@@ -18,6 +18,96 @@ public class SnapshotPipeServerTests
     private const string TestPipeName = "NetPeekTests.SnapshotPipe";
 
     [Fact]
+    public void Producer_measures_between_active_samples_without_changing_bytes()
+    {
+        var clock = new SampleClock();
+        var source = new StubSnapshotSource();
+        var frames = new Queue<TrafficSnapshot>([
+            new() { Status = "starting" },
+            new() { Status = "ok" }, // first active sample establishes the baseline
+            new() { Status = "paused" },
+            new() { Status = "ok", TotalDownloadBytes = 2_500_000 },
+        ]);
+        var produce = CollectorService.CreateTimedProducer(() =>
+        {
+            clock.Advance(20); // producer work belongs to the interval ending at the next sample
+            return frames.Dequeue();
+        }, clock);
+
+        clock.Advance(30_000); // waiting for a connection does not extend the first frame
+        Assert.Equal(1_000L, produce().SampleDurationMs);
+        clock.Advance(5_000);
+        Assert.Equal(1_000L, produce().SampleDurationMs);
+        clock.Advance(980);
+        Assert.Equal(1_000L, produce().SampleDurationMs);
+        clock.Advance(1_480);
+        Assert.Equal(1_000L, source.GetSnapshot().SampleDurationMs); // an independent source call
+        var frame = produce();
+        Assert.Equal(2_500L, frame.SampleDurationMs);
+        Assert.Equal(2_500_000UL, frame.TotalDownloadBytes);
+        Assert.Contains("\"SampleDurationMs\":2500", JsonSerializer.Serialize(frame));
+
+        clock.Advance(30_000);
+        var reconnected = CollectorService.CreateTimedProducer(() => new TrafficSnapshot { Status = "ok" }, clock);
+        Assert.Equal(1_000L, reconnected().SampleDurationMs);
+        Assert.Equal(1_000L, JsonSerializer.Deserialize<TrafficSnapshot>("{}")!.SampleDurationMs);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Etw_producer_subtracts_only_paused_ticks_even_without_a_paused_frame(bool sampleWhilePaused)
+    {
+        var clock = new SampleClock();
+        using var metadata = new ProcessMetadataCache(null, _ => default);
+        using var icons = new ProcessIconCache();
+        using var source = new EtwSnapshotSource(NullLogger<EtwSnapshotSource>.Instance, metadata, icons,
+            () => null, () => [], clock: clock);
+        var produce = CollectorService.CreateTimedProducer(source, clock);
+        var peer = System.Net.IPAddress.Parse("192.0.2.1");
+        Assert.Equal(1_000L, produce().SampleDurationMs);
+        clock.Advance(200);
+        source.Add(4, 20, false, peer, 443);
+        Assert.True(source.TogglePause());
+        clock.Advance(3_000);
+        source.Pause(); // Idempotent calls do not reset the pause start.
+        source.Add(4, 999, false, peer, 443);
+        if (sampleWhilePaused)
+        {
+            Assert.Equal("paused", produce().Status);
+        }
+        clock.Advance(7_000);
+        Assert.False(source.TogglePause());
+        clock.Advance(100);
+        source.Pause();
+        clock.Advance(400);
+        source.Resume();
+        source.Resume();
+        clock.Advance(600);
+        source.Add(4, 30, false, peer, 443);
+
+        var frame = produce();
+        Assert.Equal(900L, frame.SampleDurationMs);
+        Assert.Equal(50UL, frame.TotalDownloadBytes);
+        clock.Advance(4_250);
+        Assert.Equal(4_250L, produce().SampleDurationMs); // A normal long frame is not clamped.
+
+        source.ResetRateBaseline();
+        var reconnected = CollectorService.CreateTimedProducer(source, clock);
+        Assert.Equal(1_000L, reconnected().SampleDurationMs);
+        clock.Advance(2_100);
+        Assert.Equal(2_100L, reconnected().SampleDurationMs);
+    }
+
+    private sealed class SampleClock : TimeProvider
+    {
+        private long _timestamp;
+        public override long TimestampFrequency => 1_000;
+        public override long GetTimestamp() => _timestamp;
+        public void Advance(long ms) => _timestamp += ms;
+    }
+
+    [Fact]
     public async Task Serves_frames_and_passes_icon_updates_through()
     {
         var frameIndex = 0;

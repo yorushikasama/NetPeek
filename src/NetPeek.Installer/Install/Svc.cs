@@ -1,10 +1,11 @@
 using System.Diagnostics;
 using System.IO;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 
 namespace NetPeek.Installer;
 
-/// sc.exe / net.exe 薄封装。不引 ServiceBase 或 P/Invoke：安装/卸载各跑一次，
-/// 进程调用足够，且输出文本与 WiX ServiceControl 时代语义一一对应，排查时有据可查。
+/// sc.exe / net.exe 执行控制命令，关键安装阶段用 SCM 的数值状态确认结果。
 /// 调用方持有管理员令牌（App 入口已保证），这里不再做权限检查。
 internal static class Svc
 {
@@ -34,7 +35,111 @@ internal static class Svc
     public static (bool Ok, string Output) SetDescription(string name, string desc) =>
         Run("sc", $"description \"{name}\" \"{desc}\"");
 
-    public static (bool Ok, string Output) Start(string name) => Run("sc", $"start \"{name}\"", ignoreExitCode: true);
+    public static (bool Ok, string Output) Start(string name) => Run("sc", $"start \"{name}\"");
+
+    internal enum State { Missing = 0, Stopped = 1, StartPending, StopPending, Running, ContinuePending, PausePending, Paused, DeletePending }
+
+    public static State GetState(string name)
+    {
+        var manager = OpenSCManager(null, null, 1 /* SC_MANAGER_CONNECT */);
+        if (manager == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            var service = OpenService(manager, name, 4 /* SERVICE_QUERY_STATUS */);
+            if (service == IntPtr.Zero)
+            {
+                var error = Marshal.GetLastWin32Error();
+                if (error == 1060) return State.Missing;
+                if (error == 1072) return State.DeletePending;
+                throw new Win32Exception(error);
+            }
+            try
+            {
+                if (!QueryServiceStatus(service, out var status)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                return (State)status.CurrentState;
+            }
+            finally { CloseServiceHandle(service); }
+        }
+        finally { CloseServiceHandle(manager); }
+    }
+
+    public static void StartRunning(string name) => VerifyStart(Start(name),
+        () => WaitForState(() => GetState(name), State.Running, 15_000));
+
+    internal static void VerifyStart((bool Ok, string Output) result, Func<bool> waitRunning)
+    {
+        if (!result.Ok) throw new InvalidOperationException("采集服务启动失败：" + result.Output);
+        if (!waitRunning()) throw new InvalidOperationException("采集服务未在 15 秒内确认进入 RUNNING 状态。" + result.Output);
+    }
+
+    internal static bool WaitForState(Func<State> query, State target, int timeoutMs)
+    {
+        var timer = Stopwatch.StartNew();
+        do
+        {
+            var state = query();
+            if (state == target || (target == State.Stopped && state == State.Missing)) return true;
+            if (target == State.Running && state is State.Stopped or State.Missing) return false;
+            if (timer.ElapsedMilliseconds >= timeoutMs) return false;
+            Thread.Sleep((int)Math.Min(200, Math.Max(0, timeoutMs - timer.ElapsedMilliseconds)));
+        } while (timer.ElapsedMilliseconds <= timeoutMs);
+        return false;
+    }
+
+    public static void StopConfirmed(string name)
+    {
+        var state = GetState(name);
+        if (state is State.Stopped or State.Missing) return;
+        if (state == State.DeletePending)
+        {
+            WaitForDeletion(name);
+            return;
+        }
+        var result = state == State.StopPending ? (true, "") : Run("sc", $"stop \"{name}\"");
+        if (!WaitForState(() => GetState(name), State.Stopped, 15_000))
+            throw new InvalidOperationException("未能确认采集服务停止：" + result.Item2);
+    }
+
+    public static void DeleteConfirmed(string name)
+    {
+        var state = GetState(name);
+        if (state == State.Missing) return;
+        if (state != State.DeletePending)
+        {
+            var result = RunRaw("sc", $"delete \"{name}\"");
+            if (result.Code == 1060) return;
+            if (result.Code is not (0 or 1072))
+                throw new InvalidOperationException("移除采集服务失败：" + result.Output);
+        }
+        WaitForDeletion(name);
+    }
+
+    private static void WaitForDeletion(string name)
+    {
+        if (!WaitForState(() => GetState(name), State.Missing, 10_000))
+            throw new InvalidOperationException("采集服务仍在等待删除，请关闭服务管理器后重试。");
+    }
+
+    public static void SetImagePath(string name, string commandLine)
+    {
+        var result = RunRaw("sc", ["config", name, "binPath=", commandLine]);
+        if (result.Code != 0) throw new InvalidOperationException("更新采集服务路径失败：" + result.Output);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceStatus
+    {
+        public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode, CheckPoint, WaitHint;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenSCManager(string? machine, string? database, uint access);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenService(IntPtr manager, string name, uint access);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool QueryServiceStatus(IntPtr service, out ServiceStatus status);
+    [DllImport("advapi32.dll")]
+    private static extern bool CloseServiceHandle(IntPtr service);
 
     /// 故障自恢复：首次失败 60 秒后重启、二三次各 60 秒，24 小时无失败则重置计数。
     /// 采集端是监控工具的命根子，进程崩溃不该等人手动拉起。
@@ -72,15 +177,22 @@ internal static class Svc
     }
 
     /// 原始执行：返回真实退出码与合并输出，供需要区分「失败原因」的调用方（WaitStopped）。
-    private static (int Code, string Output) RunRaw(string file, string arguments)
+    private static (int Code, string Output) RunRaw(string file, string arguments) =>
+        RunProcess(new ProcessStartInfo(ResolveSystemExe(file), arguments));
+
+    private static (int Code, string Output) RunRaw(string file, IEnumerable<string> arguments)
     {
-        var psi = new ProcessStartInfo(ResolveSystemExe(file), arguments)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
+        var psi = new ProcessStartInfo(ResolveSystemExe(file));
+        foreach (var argument in arguments) psi.ArgumentList.Add(argument);
+        return RunProcess(psi);
+    }
+
+    private static (int Code, string Output) RunProcess(ProcessStartInfo psi)
+    {
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
         using var p = Process.Start(psi)!;
         // 两个流必须并行读：顺序 ReadToEnd 是 .NET 明示的死锁模式 —— 若子进程先写满
         // stderr 的管道缓冲，本方法还挂在 stdout 的 ReadToEnd 上，两边互相等死。

@@ -23,6 +23,52 @@ use tauri::{
 /// 托盘图标 id。同步线程要靠它取回句柄改 tooltip（`tray_by_id`）。
 const TRAY_ID: &str = "netpeek-tray";
 
+#[derive(Default)]
+struct StartupReveal(AtomicBool);
+
+impl StartupReveal {
+    fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    // 只从窗口事件线程调用：正常显窗、兜底及关闭事件按同一顺序执行。
+    fn show_once<E>(&self, show: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        if self.0.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        show()?;
+        self.cancel();
+        Ok(true)
+    }
+}
+
+static STARTUP_REVEAL: StartupReveal = StartupReveal(AtomicBool::new(false));
+
+fn reveal_main_on_ui_thread(app: &tauri::AppHandle, focus: bool) -> Result<bool, String> {
+    let w = app.get_webview_window("main").ok_or("找不到主窗口")?;
+    let shown = STARTUP_REVEAL.show_once(|| w.show().map_err(|e| e.to_string()))?;
+    if shown {
+        if focus {
+            let _ = w.set_focus();
+        }
+        notify_visibility(app, "main", true);
+    }
+    Ok(shown)
+}
+
+#[tauri::command]
+async fn reveal_main_at_startup(app: tauri::AppHandle) -> Result<bool, String> {
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = tx.try_send(reveal_main_on_ui_thread(&handle, true));
+    })
+    .map_err(|e| e.to_string())?;
+    rx.recv()
+        .await
+        .ok_or_else(|| "主窗口显窗任务未完成".to_string())?
+}
+
 /// 广播窗口可见性变化给前端。
 ///
 /// 不能只依赖 document.hidden：WebView2 在宿主窗口隐藏时是否触发 visibilitychange
@@ -86,6 +132,9 @@ fn set_webview_active(app: &tauri::AppHandle, label: &str, active: bool) {
 fn reconcile_webviews(app: &tauri::AppHandle, since_start: std::time::Duration) {
     for label in ["main", "mini"] {
         let visible = window_shown(app, label);
+        if visible && label == "main" {
+            STARTUP_REVEAL.cancel();
+        }
         match webview_active(label) {
             Some(active) if active != visible => notify_visibility(app, label, visible),
             None if visible => set_webview_active(app, label, true),
@@ -361,6 +410,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            reveal_main_at_startup,
             ai::ai_complete,
             ai::ai_test,
             ai::ai_models,
@@ -437,16 +487,10 @@ pub fn run() {
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(8));
-                    if let Some(w) = app_handle.get_webview_window("main") {
-                        // 兜底窗口的全部意义就是「前端没能把窗口显示出来时强制拉起来」，
-                        // 所以判断必须以「显示不出来」为准。unwrap_or(true) 让 is_visible()
-                        // 出错时被当成「窗口可见」→ !true = false → 恰好在最该生效的
-                        // 那一刻不显示；取反成 false（出错即视为不可见）才是安全网的语义。
-                        if !w.is_visible().unwrap_or(false) {
-                            let _ = w.show();
-                            notify_visibility(&app_handle, "main", true);
-                        }
-                    }
+                    let handle = app_handle.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        let _ = reveal_main_on_ui_thread(&handle, false);
+                    });
                 });
             }
 
@@ -574,6 +618,9 @@ pub fn run() {
                 // 关闭主窗改为隐藏到托盘，程序继续运行。
                 // 这里在事件循环线程上，hide() 出错时不能 unwrap —— 那会 panic 掉整个
                 // 事件循环使 UI 进程崩溃。忽略错误、继续走隐藏语义即可（与本文件其余窗口操作一致）。
+                if window.label() == "main" {
+                    STARTUP_REVEAL.cancel();
+                }
                 let _ = window.hide();
                 notify_visibility(window.app_handle(), window.label(), false);
                 api.prevent_close();
@@ -607,6 +654,7 @@ pub fn run() {
 
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        STARTUP_REVEAL.cancel();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -631,7 +679,19 @@ fn toggle_main(app: &tauri::AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{main_item_text, mini_item_text, pause_item_text, tooltip_text, tray_paused};
+    use super::{main_item_text, mini_item_text, pause_item_text, tooltip_text, tray_paused, StartupReveal};
+
+    #[test]
+    fn startup_reveal_is_one_shot_after_success_or_user_close() {
+        let shown = StartupReveal::default();
+        assert_eq!(shown.show_once(|| Err::<(), _>("show failed")), Err("show failed"));
+        assert_eq!(shown.show_once(|| Ok::<(), ()>(())), Ok(true));
+        assert_eq!(shown.show_once(|| Err::<(), _>("must not show again")), Ok(false));
+
+        let closed = StartupReveal::default();
+        closed.cancel();
+        assert_eq!(closed.show_once(|| Err::<(), _>("must stay hidden")), Ok(false));
+    }
 
     /// 三个文案都必须是「一个状态一个词」，不能两边写成同一句 ——
     /// 那正是用户报的「托盘状态没跟实际同步」的样子。

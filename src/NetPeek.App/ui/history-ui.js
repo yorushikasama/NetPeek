@@ -5,16 +5,15 @@
 //   - 预设档（近 7/30/90 天）走 history_daily(days)；
 //   - 自定义区间按天走 history_range_days(start, end)；
 //   - 自定义区间按**小时**走 history_range(start, end, bucket=3600)。
-// 前两条返回按「本地日期 × 应用」聚合的行，第三条返回按「本地整点 × 应用」聚合的行
-// （后端那边本来就有，只是从来没人调用；自定义档过去只能靠天数近似，取回的数据
-// 和所选窗口零重叠，柱图整片是空的 —— 所以它加过真正的起止边界）。
+// 前两条返回按「本地日期 × 应用」聚合的行，第三条返回按「本地小时槽位 × 应用」聚合的行。
+// 小时槽位的 UTC 边界由前端传给 SQL，图和数据不各自用一套时区规则。
 // 不拉分钟级原始行 —— 30 天 × 1440 分钟 × N 进程的 JSON 前端解析不动，
 // 聚合在 SQL 里做完再过线。同一份数据同时喂三处：柱图、区间合计、应用排行。
 //
 // 粒度由区间长度自动定（planQuery）：≤ HOUR_MODE_MAX_HOURS 小时走小时柱，否则按天。
 // 时刻框在按天档置灰 —— 悄悄忽略用户填的时刻，比当场置灰更糟。
 //
-// 槽位（slot）是全屏唯一的时间键：按天是 'YYYY-MM-DD'，按小时是 'YYYY-MM-DDTHH'。
+// 槽位（slot）是全屏唯一的时间键：按天是本地日期，按小时是带 UTC 偏移的本地时刻。
 // 骨架、过滤、合计、导出全走它。从前到处直接写 r.day，多一档粒度就要改十几处判断，
 // 漏一处不会报错，只会静默错算。
 //
@@ -41,10 +40,10 @@
   // 超过这个小时数就退回按天：72 根小时柱和 90 根日柱是同一量级的可读性，
   // 再长下去 x 轴就得靠 hideOverlap 大面积丢标签，读不出是哪一段。
   const HOUR_MODE_MAX_HOURS = 72;
-  // 小时骨架的兜底上限。正常走不到（上面的门槛已经把区间卡在 73 格以内），
-  // 它只防「区间两端的时刻被手敲坏」这类输入把画布喂爆。
+  // 半小时换挡时 72 小时也可能覆盖 73 根以上的柱；这里另设防御上限。
   const MAX_RANGE_HOURS = 240;
-  const HOUR_MS = 3_600_000;
+  const MINUTE_MS = 60_000;
+  const HOUR_MS = 60 * MINUTE_MS;
 
   const els = {
     range: $('histRange'),
@@ -80,10 +79,10 @@
 
   let days = DEFAULT_DAYS;
   // 自定义区间：start/end 是 'YYYY-MM-DD'，startTime/endTime 是 'HH:MM'。
-  // 时刻只在按小时档生效（planQuery 判），按天档一律当 00:00 / 23:59 看。
+  // 按天含两端日期，时刻只在按小时档生效（planQuery 判）。
   let customRange = null;
   let unit = 'day';       // 'day' | 'hour'：当前生效的粒度，由 planQuery 定
-  let hourWin = null;     // 按小时档的实际窗口 { startMs, endMs }（上界已夹到「现在」）
+  let hourSlots = [];     // 与当前小时查询共用的槽位键
   let rows = [];          // [{ slot, name, down, up }]
   let windowDays = 0;     // rows 覆盖的「最近 N 天」天数；自定义区间时为 0
   let inspectorRows = null; // 检查栏 30 天曲线的独立缓存，理由见 dailyFor
@@ -189,49 +188,35 @@
     return Math.round((b - a) / 86_400_000) + 1;
   }
 
-  // ---------- 槽位 ----------
-  // 时间键只有这两种形状。按小时时用 'YYYY-MM-DDTHH'：T 分隔符是 ISO 的老规矩，
-  // 而且它让「同一天的小时槽」在前缀上就聚在一起，排序和 startsWith 切片都省事。
-
+  // 同一墙钟时刻在回拨时可以出现两次，偏移是槽位身份的一部分。
   function hourKey(d) {
-    return `${dayKey(d)}T${String(d.getHours()).padStart(2, '0')}`;
+    const two = (n) => String(n).padStart(2, '0');
+    const offset = -d.getTimezoneOffset();
+    const abs = Math.abs(offset);
+    return `${dayKey(d)}T${two(d.getHours())}:${two(d.getMinutes())}`
+      + `${offset < 0 ? '-' : '+'}${two(Math.floor(abs / 60))}:${two(abs % 60)}`;
   }
 
   function isHourSlot(slot) {
-    return typeof slot === 'string' && slot.length === 13;
+    return typeof slot === 'string' && slot[10] === 'T';
   }
 
-  /** 把毫秒时间戳夹到它所在的本地整点。 */
-  function floorHour(ms) {
-    const d = new Date(ms);
-    d.setMinutes(0, 0, 0);
-    return d.getTime();
-  }
-
-  // 按小时档的骨架：从起点所在整点到「最后一个有数据的整点」。
-  // 结束时刻正好压在整点上时要退一格 —— 「08:00 ~ 12:00」是 08/09/10/11 四根柱，
-  // 不是五根：最后一根覆盖 [12:00, 12:00) 恒为空，画出来像掉数据。
-  //
-  // 递增必须走绝对毫秒（t += HOUR_MS），不能用 setHours(getHours() + 1)：
-  // 后者按**本地墙钟小时**加一，夏令时两处都会出错——
-  //   · 春季跳变（本地 02:00 那一刻不存在）：加到这一格时被规范化成 03:00，
-  //     该小时整格被跳过，骨架少一根，而数据里那一格仍在 perSlot 中 ——
-  //     buildBuckets 只遍历骨架键，于是这格被静默丢弃，合计与排行一起少算。
-  //   · 秋季回拨（本地 01:00 出现两次）：两格算出同一个 hourKey，后者覆盖前者。
-  // 绝对毫秒递增后逐格取本地整点，两种情况都不重不漏。
-  function hourKeysBetween(startMs, endMs) {
+  // 分钟是历史库的储存精度。沿 UTC 分钟检查本地整点和偏移变化：
+  // 回拨开始新槽，前拨可从 :30 开始。往前扫一小时保留起点所在槽的真实边界。
+  // 仅扫描 [startMs, endMs) 覆盖的槽，结束恰好踩在换挡点也不多画一柱。
+  function hourSlotsBetween(startMs, endMs) {
     const out = [];
-    let last = floorHour(endMs);
-    const e = new Date(endMs);
-    if (e.getMinutes() === 0 && e.getSeconds() === 0 && e.getMilliseconds() === 0) last -= HOUR_MS;
-    let t = floorHour(startMs);
-    // 去重兜底：非整小时偏移的时区（如 UTC+5:30）里两次 floorHour 可能落回同一个
-    // 本地小时键。那不是 DST，是键本身的歧义 —— 宁可少一根，也不要两根同键互相覆盖。
-    const seen = new Set();
-    while (t <= last && out.length < MAX_RANGE_HOURS) {
-      const key = hourKey(new Date(t));
-      if (!seen.has(key)) { seen.add(key); out.push(key); }
-      t += HOUR_MS;
+    if (!(startMs < endMs)) return out;
+    const firstMinute = Math.floor(startMs / MINUTE_MS) * MINUTE_MS;
+    let prevOffset;
+    for (let t = firstMinute - HOUR_MS; t < endMs && out.length < MAX_RANGE_HOURS; t += MINUTE_MS) {
+      const d = new Date(t);
+      const offset = d.getTimezoneOffset();
+      if (d.getMinutes() === 0 || (prevOffset !== undefined && offset !== prevOffset)) {
+        if (t <= startMs) out.length = 0;
+        out.push({ ts: t / 1000, key: hourKey(d) });
+      }
+      prevOffset = offset;
     }
     return out;
   }
@@ -241,20 +226,17 @@
     return String(slot).slice(0, 10);
   }
 
-  // 自定义区间两端的本地时刻。用带时间的字面量构造 —— 裸的 'YYYY-MM-DD'
-  // 会被 Date 当成 UTC 解析，同样会错一格。时刻缺失时补成整日边界。
+  // 空白结束表示含整个结束日，换成下一本地日的零点作为排他上界。
   function rangeBounds(r) {
     const a = new Date(`${r.start}T${r.startTime || '00:00'}:00`);
-    const b = new Date(`${r.end}T${r.endTime || '23:59'}:00`);
-    return { a, b };
+    if (r.endTime) return { a, b: new Date(`${r.end}T${r.endTime}:00`) };
+    return { a, b: new Date(`${r.end}T24:00:00`) };
   }
 
   /**
    * 当前区间该用哪种粒度、查哪一段。这是「档位」唯一的判定处：
-   * loadRows 用它发查询，骨架/标题/导出也都读它落下来的 unit 与 hourWin。
-   *
-   * 上界夹到「现在」：库里按分钟落盘，未来时段必然为空，画出来是一排空柱，
-   * 读起来像掉数据。夹完仍按整点骨架排，最后一根就是当前这一小时。
+   * loadRows 用它发查询，骨架/标题/导出用同一次查询留下的槽位。
+   * 上界夹到「现在」，再从实际区间生成骨架。
    */
   function planQuery(range) {
     if (!range) return { unit: 'day', startMs: 0, endMs: 0 };
@@ -268,11 +250,10 @@
   }
 
   // 区间在界面上的说法（卡头标题、CSV 文件名）。两种粒度写法不同不是洁癖：
-  // 整日档把 00:00 ~ 23:59 写出来是「全天」的同义反复，纯噪音；
-  // 小时档则非写不可 —— 否则「8 月 18 日 ~ 8 月 18 日」读起来像一个空区间。
+  // 整日档只显示日期；小时档要给出起止时刻。
   function rangeText(r, gran) {
     if (gran === 'hour') {
-      return `${labelOf(r.start)} ${r.startTime || '00:00'} ~ ${labelOf(r.end)} ${r.endTime || '23:59'}`;
+      return `${labelOf(r.start)} ${r.startTime || '00:00'} ~ ${labelOf(r.end)} ${r.endTime || '24:00'}`;
     }
     return r.start === r.end ? labelOf(r.start) : `${labelOf(r.start)} ~ ${labelOf(r.end)}`;
   }
@@ -281,12 +262,12 @@
   // （悬浮卡、侧栏标题用）。两种粒度共用一个形状，调用方不必各自判断。
   function slotLabel(slot) {
     if (!isHourSlot(slot)) return labelOf(slot);
-    return `${String(Number(slot.slice(11, 13))).padStart(2, '0')}:00`;
+    return slot.slice(11, 16);
   }
 
   function slotFullLabel(slot) {
     if (!isHourSlot(slot)) return labelOf(slot);
-    return `${labelOf(dayOfSlot(slot))} ${slotLabel(slot)}`;
+    return `${labelOf(dayOfSlot(slot))} ${slotLabel(slot)} (UTC${slot.slice(16)})`;
   }
 
   function labelOf(dayStr) {
@@ -301,8 +282,7 @@
 
   // 按天 / 按小时 / 按周分组。按周时组标签用组内第一天。
   //
-  // 周分组只出现在按天档（骨架长于 WEEK_AGG_THRESHOLD 时）—— 按小时档最多 73 格，
-  // 再聚一次就是「每 168 小时一根」，读不出任何东西。
+  // 周分组只出现在按天档（骨架长于 WEEK_AGG_THRESHOLD 时）；小时档不再聚合。
   //
   // 周分组对齐自然周（周一起）。老实现从区间起点每 7 天切一刀，于是悬浮卡写着
   // 「9 月 3 日 当周」而实际是「从 9 月 3 日起数 7 天」—— 用户读到「当周」
@@ -416,7 +396,7 @@
       // 悬停小卡：两个系列的名称。周聚合的标题必须说清是一组天数而不是某一天，
       // 否则一周的合计会被读成单日用量（差 7 倍）。组已对齐自然周，但首尾两组
       // 可能不足 7 天，所以标题按 slots 的实际长度说话，不写死「当周」。
-      // 按小时档每格恒为一小时，full 自己就说明了是哪一小时这天的几点。
+      // 小时槽可能被夏令时截短或回拨，full 包含时刻和 UTC 偏移。
       seriesNames: ['下载', '上传'],
       tipTitle: (b) => (b.slots.length > 1 ? `${b.full}（${b.slots.length} 天合计）` : b.full),
     });
@@ -596,7 +576,7 @@
   // 这里是 hourly / daily / weekly 三档分岔的地方，别处再算一遍必然漂移。
   function activeSlotKeys() {
     if (!customRange) return dayKeys(days);
-    if (unit === 'hour' && hourWin) return hourKeysBetween(hourWin.startMs, hourWin.endMs);
+    if (unit === 'hour') return hourSlots;
     return dayKeysBetween(customRange.start, customRange.end);
   }
 
@@ -624,10 +604,9 @@
     const forRange = customRange;
     const forDays = days;
     const plan = planQuery(forRange);
-    // 三条路的返回形状不同，进来先归一成同一种行：{ slot, name, down, up }。
-    // 按小时的 ts 是**桶起点**（本地整点对齐，见 history.rs 的 query_range_buckets），
-    // 转成本地时刻串就得到与骨架同源的键 —— 别拿 ts 直接拼字符串，
-    // UTC+8 下会整体偏 8 小时、一根柱都填不上。
+    // 三种返回形状归一成 { slot, name, down, up }。小时结果按 SQL 回传的边界
+    // 查原槽位键，不用再把时间戳截一次本地整点（半小时换挡的起点不在整点）。
+    const slots = plan.unit === 'hour' ? hourSlotsBetween(plan.startMs, plan.endMs) : [];
     let next;
     try {
       let raw;
@@ -637,9 +616,11 @@
           end: Math.ceil(plan.endMs / 1000),
           bucket: 3600,
           anchor: 0,
+          hourStarts: slots.map((slot) => slot.ts),
         });
+        const keyByTs = new Map(slots.map(({ ts, key }) => [ts, key]));
         next = JSON.parse(raw || '[]').map((row) => ({
-          slot: hourKey(new Date(row.ts * 1000)), name: row.name, down: row.down, up: row.up,
+          slot: keyByTs.get(row.ts), name: row.name, down: row.down, up: row.up,
         }));
       } else if (forRange) {
         // 自定义区间必须走 history_range_days：history_daily 只认「从今天往前数 N 天」，
@@ -665,7 +646,7 @@
     rows = next;
     windowDays = forRange ? 0 : forDays;
     unit = plan.unit;
-    hourWin = plan.unit === 'hour' ? { startMs: plan.startMs, endMs: plan.endMs } : null;
+    hourSlots = slots.map((slot) => slot.key);
     loading = false;
     els.canvas.classList.remove('is-loading');
     loaded = true;
@@ -690,8 +671,7 @@
     const scopeKeys = selected >= 0 ? buckets[selected].slots : activeSlotKeys();
     const keySet = new Set(scopeKeys);
     const exportRows = rows.filter((r) => keySet.has(r.slot));
-    // 表头跟着粒度走：按小时档第一列是「2026-09-16T08」，仍写「日期」会让人
-    // 以为一天一行、把 24 行读成 24 天。
+    // 小时列保留 UTC 偏移，回拨前后的同名时刻在导出里也能区分。
     const header = unit === 'hour' ? '小时,应用,下载字节,上传字节' : '日期,应用,下载字节,上传字节';
     // 进程名不可信：以 = + - @ 或制表/回车开头的单元格会被 Excel/Sheets 当公式执行
     // （CSV 公式注入）。前置单引号让它当纯文本，再做标准的双引号转义。
@@ -703,8 +683,8 @@
     const lines = exportRows.map((r) => `${r.slot},${csvCell(r.name)},${r.down},${r.up}`);
     const blob = new Blob([`\ufeff${[header, ...lines].join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' });
     // 文件名说清导出的到底是哪一段：单格给槽位，多格给起止，预设档给天数。
-    // 小时槽位里的 T 换成下划线 —— 「…-08T00_…-12T00」读起来像两个文件名。
-    const tag = (slot) => slot.replace(/T/g, '_');
+    // 小时槽位含时刻和偏移，文件名去掉 Windows 不允许的冒号。日槽位不变。
+    const tag = (slot) => slot.replace('T', '_').replace(/:/g, '');
     let suffix;
     if (scopeKeys.length === 1) {
       suffix = tag(scopeKeys[0]);
@@ -758,9 +738,7 @@
       const picked = selected >= 0 ? dayOfSlot(buckets[selected].slots[0]) : dayKeys(1)[0];
       els.startDate.value = customRange ? customRange.start : picked;
       els.endDate.value = customRange ? customRange.end : picked;
-      // 留空 = 全天。存的就是空串，不在这里补 00:00 / 23:59 ——
-      // 补过一次以后重新打开这一档，字段里会写着「你上次明确选了 00:00 和 23:59」，
-      // 而用户其实什么都没填。归一交给 rangeBounds，它本来就认空值。
+      // 留空表示全天；保留原样，交给 rangeBounds 算本地日界。
       els.startTime.value = customRange ? customRange.startTime : '';
       els.endTime.value = customRange ? customRange.endTime : '';
       applyDateBounds();
@@ -792,21 +770,21 @@
     const { a, b } = rangeBounds(draft);
     // planQuery 对反向范围 / 未来起点也会退回 day，但那不代表区间过长。
     // 保留时刻字段供原地修正；具体错误由提交侧按日期、时刻的顺序提示。
-    if (a > b || a.getTime() > Date.now()) {
+    if (a >= b || a.getTime() >= Date.now()) {
       els.startTimeWrap.hidden = false;
       els.endTimeWrap.hidden = false;
       els.granNote.textContent = '';
       return;
     }
     // 回执读的是**将要画出来的那一份**，不是把 planQuery 的输入重念一遍：
-    // 小时数走 hourKeysBetween（同一套骨架），天数走 dayKeysBetween 的计数口径，
+    // 小时数走 hourSlotsBetween（同一套骨架），天数走日档的日期计数，
     // 于是「共 N 小时」和点完之后柱图上真有的根数永远一致。
     const plan = planQuery(draft);
     const hourly = plan.unit === 'hour';
     els.startTimeWrap.hidden = !hourly;
     els.endTimeWrap.hidden = !hourly;
     if (hourly) {
-      els.granNote.textContent = `按小时聚合 · 共 ${hourKeysBetween(plan.startMs, plan.endMs).length} 小时`;
+      els.granNote.textContent = `按小时聚合 · 共 ${hourSlotsBetween(plan.startMs, plan.endMs).length} 小时`;
       return;
     }
     // 按天档还分天/周两级，判据与 buildBuckets 同一处门槛 —— 回执说的必须是
@@ -904,6 +882,10 @@
     }
     if (bound.a.getTime() > Date.now()) {
       showRangeError('开始时间不能晚于当前时间。');
+      return;
+    }
+    if (bound.a.getTime() === Math.min(bound.b.getTime(), Date.now())) {
+      showRangeError('区间不能为空，请选择更晚的结束时间。');
       return;
     }
     // 原始范围合法后才归一长范围；粒度来自数据，不依赖控件显隐。

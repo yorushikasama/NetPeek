@@ -89,7 +89,14 @@ function rangeValues(t) {
   return ['histStartDate', 'histEndDate', 'histStartTime', 'histEndTime'].map((id) => t.el(id).value);
 }
 function checkQuery(t, command, args) {
-  eq(JSON.stringify(t.queries().at(-1)), JSON.stringify({ command, args }), '查询命令及边界准确');
+  const query = t.queries().at(-1);
+  if (command === 'history_range') {
+    const { hourStarts, ...legacyArgs } = query?.args ?? {};
+    ok(Array.isArray(hourStarts) && hourStarts.length > 0, '小时查询携带非空槽位数组');
+    eq(JSON.stringify({ command: query?.command, args: legacyArgs }), JSON.stringify({ command, args }), '查询命令及边界准确');
+  } else {
+    eq(JSON.stringify(query), JSON.stringify({ command, args }), '查询命令及边界准确');
+  }
   eq(t.el('histCustomRange').hidden, true, '合法提交关闭表单');
   eq(t.el('histRangeError').hidden, true, '合法提交不残留错误');
   eq(t.el('histCustomToggle').classList.contains('is-active'), true, '自定义范围成为当前档位');
@@ -243,10 +250,10 @@ for (const actual of [true, false]) {
   await flush(t);
   eq(t.saves().length, 1, '无关设置仍防抖保存一次');
   eq(t.saves().at(-1)?.rateUnit, 'mb', '单位改动正常保存');
-  eq(t.saves().at(-1)?.autostart, actual, '无关设置不把旧文件自启动值写回');
+  eq(Object.hasOwn(t.saves().at(-1), 'autostart'), false, '无关保存不发送自启动意图');
 }
 
-section('自启动：change 立即保存后回读，后续保存不反弹（双向）');
+section('自启动：change 立即保存后回读，后续普通保存不重发意图（双向）');
 for (const actual of [false, true]) {
   let reads = 0;
   const t = fixture({ replies: {
@@ -266,7 +273,8 @@ for (const actual of [false, true]) {
   await flush(t);
   eq(t.saves().length, 2, '无关变更仍可正常保存');
   eq(t.saves().at(-1)?.recordUnattributed, false, '无关字段保存正常');
-  eq(t.saves().at(-1)?.autostart, actual, '后续保存沿用实际值而非刚才的请求值');
+  eq(Object.hasOwn(t.saves().at(-1), 'autostart'), false, '普通变更不再触发注册表比较');
+  eq(reads, 2, '普通变更不额外回读');
 }
 
 section('自启动：初始化回读失败保留文件值 / 缓存值 / 默认值');
@@ -281,7 +289,7 @@ for (const sample of [
   eq(t.el('setAutostart').checked, sample.expected, '初始化失败保留原降级勾选态');
   change(t, 'setRateUnit', 'kb');
   await flush(t);
-  eq(t.saves().at(-1)?.autostart, sample.expected, '初始化失败保留原降级状态');
+  eq(Object.hasOwn(t.saves().at(-1), 'autostart'), false, '回读失败也不能把降级值发给普通保存');
 }
 
 section('自启动：变更后回读失败不回滚用户选择（双向）');
@@ -297,7 +305,7 @@ for (const initial of [false, true]) {
   eq(t.el('setAutostart').checked, !initial, '回读失败保留用户勾选态');
   change(t, 'setRateUnit', 'gb');
   await flush(t);
-  eq(t.saves().at(-1)?.autostart, !initial, '回读失败后内部状态仍是用户选择');
+  eq(Object.hasOwn(t.saves().at(-1), 'autostart'), false, '后续普通保存不重试自启动写入');
 }
 
 section('自启动：保存失败仍写本地缓存，成功回读参与后续降级保存');
@@ -329,6 +337,102 @@ section('自启动：无 Tauri 时保持本地缓存降级流程');
   eq(t.cached().autostart, false, '无关设置不重置缓存自启动状态');
   eq(t.cached().rateUnit, 'mb', '无关设置继续写缓存');
   eq(t.calls.length, 0, '浏览器环境没有 IPC 调用');
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+section('自启动：慢保存及迟到的回读不覆盖较新的切换');
+{
+  const firstSave = deferred(), firstRead = deferred(), secondSave = deferred();
+  let reads = 0;
+  const t = fixture({ replies: {
+    save_settings: ({ json }) => {
+      const { autostart } = JSON.parse(json);
+      if (autostart === true) return firstSave.promise;
+      if (autostart === false) return secondSave.promise;
+    },
+    get_autostart: () => ++reads === 2 ? firstRead.promise : false,
+  } });
+  await t.ctx.NetPeekSettingsUI.init();
+  change(t, 'setAutostart', true);
+  await settle(t);
+  change(t, 'setRateUnit', 'mb');
+  await flush(t);
+  change(t, 'setAutostart', false);
+  await settle(t);
+  eq(t.saves().length, 1, '慢请求期间不启动会和它乱序完成的保存');
+  firstSave.resolve();
+  await settle(t);
+  eq(t.saves().length, 1, '自启动回读仍在同一保存队列');
+  firstRead.resolve(true);
+  await settle(t);
+  eq(t.el('setAutostart').checked, false, '旧回读不回滚较新勾选');
+  eq(t.saves().length, 3, '待保存的普通变更和第二次自启动操作均执行');
+  eq(t.saves()[1]?.rateUnit, 'mb', '普通变更保留');
+  eq(Object.hasOwn(t.saves()[1], 'autostart'), false, '普通变更不重发正在切换的值');
+  eq(t.saves()[2]?.autostart, false, '最后一次自启动操作最后落盘');
+  secondSave.resolve();
+  await settle(t);
+}
+
+section('自启动：初始化读回晚于显式操作时不覆盖新选择');
+{
+  const initial = deferred();
+  let reads = 0;
+  const t = fixture({ replies: { get_autostart: () => ++reads === 1 ? initial.promise : true } });
+  const init = t.ctx.NetPeekSettingsUI.init();
+  await settle(t);
+  change(t, 'setAutostart', true);
+  await settle(t);
+  initial.resolve(false);
+  await init;
+  eq(t.el('setAutostart').checked, true, '启动阶段的旧查询不能覆盖显式操作');
+}
+
+section('国家库：复用换库和复位命令，普通保存不携带旧路径');
+{
+  const oldPath = 'D:\\geo\\old.mmdb', newPath = 'D:\\geo\\new.mmdb';
+  const picking = deferred();
+  let activePath = oldPath, resetCount = 0;
+  const t = fixture({ replies: {
+    load_settings: JSON.stringify({ countryDbPath: oldPath }),
+    country_db_info: () => JSON.stringify(activePath ? { mode: 'custom', path: activePath } : { mode: 'builtin' }),
+    pick_country_db: async () => {
+      await picking.promise;
+      activePath = newPath;
+    },
+    set_country_db: ({ path }) => {
+      eq(path, '', '复位仍用空路径调用专门命令');
+      if (++resetCount === 1) fail();
+      activePath = path;
+    },
+  } });
+  await t.ctx.NetPeekSettingsUI.init();
+  eq(t.el('geoDbInfo').title, oldPath, '初始化显示正在使用的库路径');
+  change(t, 'setRateUnit', 'mb');
+  t.el('geoDbPick').click();
+  await settle(t);
+  eq(t.el('geoDbReset').disabled, true, '选库时不能同时复位');
+  await flush(t);
+  eq(Object.hasOwn(t.saves().at(-1), 'countryDbPath'), false, '换库期间的普通保存不带旧路径');
+  picking.resolve();
+  await settle(t);
+  eq(t.el('geoDbInfo').title, newPath, '换库后刷新生效路径');
+  t.el('geoDbReset').click();
+  await settle(t);
+  eq(t.el('geoDbInfo').className, 'note is-error', '复位失败明确提示');
+  eq(t.el('geoDbReset').disabled, false, '复位失败仍可重试');
+  t.el('geoDbReset').click();
+  await settle(t);
+  eq(t.el('geoDbReset').disabled, true, '切回内嵌后不能重复复位');
+  eq(t.el('geoDbInfo').title, '随应用版本发布，不会自动更新', '不残留之前自定义路径');
+  change(t, 'setRateUnit', 'gb');
+  await flush(t);
+  eq(Object.hasOwn(t.saves().at(-1), 'countryDbPath'), false, '复位后的普通保存也不带旧路径');
 }
 
 process.exit(report('forms-events.test'));

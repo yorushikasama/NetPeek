@@ -54,13 +54,10 @@ function histRows(n) {
   return rows;
 }
 
-// 小时桶（history_range，bucket=3600）的假数据。ts 必须是**桶起点**且与本地整点
-// 对齐 —— 真后端就是这么给的（history.rs 的 query_range_buckets），前端拿 ts
-// 转本地时刻串去对骨架。这里少对齐一格，柱图上就是整片错位而不是少一根。
-function hourRows(startSec, endSec) {
+// 模拟真实后端：用界面传入的实际小时边界，不假定每小时都是 3600 秒。
+function hourRows(hourStarts) {
   const rows = [];
-  const first = Math.floor(startSec / 3600) * 3600;
-  for (let t = first; t < endSec; t += 3600) {
+  for (const t of hourStarts || []) {
     const hour = new Date(t * 1000).getHours();
     HIST_NAMES.slice(0, 4).forEach((name, i) => {
       const wave = 1 + Math.abs(Math.sin(hour / 3 + i));
@@ -77,7 +74,8 @@ window.__TAURI__ = {
         case 'history_daily': return JSON.stringify(histRows(Math.min(Number(args && args.days) || 30, 400)));
         case 'history_process_totals': return JSON.stringify(day24Rows());
         case 'history_range_days': return JSON.stringify(histRows(30));
-        case 'history_range': return JSON.stringify(hourRows(Number(args && args.start) || 0, Number(args && args.end) || 0));
+        case 'history_range': return JSON.stringify(hourRows(args?.hourStarts));
+        case 'reveal_main_at_startup': return true;
         case 'history_stats': return JSON.stringify({
           rows: 41870,
           bytes: 6.4 * 1024 * 1024,

@@ -14,7 +14,9 @@ internal static class Defs
     public const string AppExeName = "NetPeek.exe";
     public const string SetupExeName = "NetPeek.Setup.exe";
     public const string CollectorRelDir = "collector";
-    public const string CollectorExeRelPath = CollectorRelDir + "\\NetPeek.Collector.exe";
+    public const string CollectorExeName = "NetPeek.Collector.exe";
+    public const string CollectorExeRelPath = CollectorRelDir + "\\" + CollectorExeName;
+    public const string InstallVolumeValue = "InstallVolumeGuid";
 
     /// 主应用数据目录（Tauri identifier）。用户拍板：卸载时**全部清除**，含历史库。
     public const string AppDataDirName = "com.netpeek.app";

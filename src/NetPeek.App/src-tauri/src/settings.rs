@@ -19,9 +19,39 @@ use tauri::{AppHandle, Manager};
 const SETTINGS_FILE: &str = "settings.json";
 const AUTOSTART_VALUE: &str = "NetPeek";
 
-#[derive(Default)]
 pub struct SettingsState {
     inner: Mutex<serde_json::Value>,
+    // 写事务必须串行，但读阈值的采集线程不必等磁盘、MMDB 或 reg.exe。
+    writer: Mutex<()>,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self::new(defaults())
+    }
+}
+
+impl SettingsState {
+    fn new(value: serde_json::Value) -> Self {
+        Self {
+            inner: Mutex::new(value),
+            writer: Mutex::new(()),
+        }
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn update<T>(
+        &self,
+        edit: impl FnOnce(&serde_json::Value) -> Result<(serde_json::Value, T), String>,
+    ) -> Result<T, String> {
+        let _write = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, result) = edit(&self.snapshot())?;
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(result)
+    }
 }
 
 /// 读取网速提醒阈值（downAlertMb, upAlertMb），缺省 / 非数值一律按 0（关闭）。
@@ -142,25 +172,6 @@ fn sanitize(v: &mut serde_json::Value) {
     }
 }
 
-/// 取自定义国家库路径（空串 = 用内嵌库）。
-pub fn country_db_path(state: &SettingsState) -> String {
-    state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get("countryDbPath")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
-}
-
-/// 取设置里记录的 autostart 值。只反映文件/内存态，**不代表注册表真值** ——
-/// 那要问 get_autostart。这里只用来判断「这次保存是否翻转了自启」，
-/// 好省掉改其它字段时那次无谓的 reg.exe 调用。
-pub fn autostart_of(inner: &serde_json::Value) -> Option<bool> {
-    inner.get("autostart").and_then(|v| v.as_bool())
-}
-
 /// 按设置内容切换国家库。失败只回错误串，不动全局状态（见 geo::apply 的说明）。
 fn apply_country_db(value: &serde_json::Value) -> Result<crate::geo::DbInfo, String> {
     crate::geo::apply(value.get("countryDbPath").and_then(|v| v.as_str()))
@@ -253,8 +264,7 @@ fn merged_with_defaults(file: Option<serde_json::Value>) -> serde_json::Value {
     for (k, vv) in src {
         dst.insert(k.clone(), vv.clone());
     }
-    // 补默认值之后再做范围修正：顺序不能反，sanitize 以「字段已存在」为前提。
-    // 合并与修正都收口在这里，init / load_settings / save_settings 三条路径共享同一套规则。
+    // 补默认值之后再做范围修正；保存补丁时也沿用相同的 sanitize 规则。
     sanitize(&mut out);
     out
 }
@@ -268,9 +278,7 @@ pub fn init(app: &AppHandle) -> Result<SettingsState, String> {
     if let Err(e) = apply_country_db(&inner) {
         eprintln!("[NetPeek] 自定义国家库加载失败，改用内嵌库：{e}");
     }
-    Ok(SettingsState {
-        inner: Mutex::new(inner),
-    })
+    Ok(SettingsState::new(inner))
 }
 
 /// 读取设置（内存态 JSON 字符串）。
@@ -279,11 +287,7 @@ pub fn load_settings(app: AppHandle) -> Result<String, String> {
     // 窗口页面可能在 setup 完成前就 invoke（如 visible 的窗口提前加载），
     // 此时 state 尚未 manage：回退到文件/默认值，不 panic。
     let inner = match app.try_state::<SettingsState>() {
-        Some(state) => state
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
+        Some(state) => state.snapshot(),
         None => {
             let path = data_dir(&app)?.join(SETTINGS_FILE);
             merged_with_defaults(read_settings_file(&path))
@@ -292,72 +296,60 @@ pub fn load_settings(app: AppHandle) -> Result<String, String> {
     serde_json::to_string(&inner).map_err(|e| format!("设置序列化失败: {e}"))
 }
 
-/// 覆盖保存设置（整体写入，避免并发写局部字段），并同步注册表 autostart。
-///
-/// async + spawn_blocking：本命令在设置屏每次改动（拖滑杆、换单位）时都会调，
-/// 里面既有 8MB MMDB 的读与解析、原子落盘，还要 spawn 一次 reg.exe 并等它退出 ——
-/// 留在同步命令里会占住主线程，表现为拖滑杆时整个窗口发涩。整体搬进 spawn_blocking，
-/// 顺带保证内部那几把 Mutex 仍在一处同步上下文里，不会跨 await 持有。
+/// 保存普通设置。只有显式传入布尔型 autostart 才同步注册表；国家库只由换库命令维护。
 #[tauri::command]
 pub async fn save_settings(app: AppHandle, json: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || save_settings_blocking(app, json))
+    let patch = serde_json::from_str(&json).map_err(|e| format!("设置 JSON 解析失败: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || save_settings_blocking(&app, patch))
         .await
         .map_err(|e| format!("保存设置任务失败: {e}"))?
 }
 
-fn save_settings_blocking(app: AppHandle, json: String) -> Result<(), String> {
-    let value: serde_json::Value =
-        serde_json::from_str(&json).map_err(|e| format!("设置 JSON 解析失败: {e}"))?;
-
-    // 落盘前走同一套「补默认 + 范围修正」：前端只发它认识的字段，补齐后
-    // 文件内容 = 内存态 = 下次 init 的结果，三者不会漂移；同时也挡住了绕过界面
-    // 直接 invoke 传越界值的路径（save_settings 是公开命令）。
-    let value = merged_with_defaults(Some(value));
-
-    // 顺序是「先验证生效、再落盘、最后更新内存」：任一步失败都不留下半成品。
-    //   1. 国家库先 apply：geo::apply 验证+切换是原子的，坏路径在这里就回 Err，
-    //      不会先把坏 countryDbPath 写进文件/内存再失败（那会留下一个下次启动仍报错的配置）。
-    //   2. 再写 settings.json：文件写失败时内存保持原样，不会出现「内存已改、磁盘还是旧值、
-    //      重启静默回退」的分叉。
-    //   3. 最后才更新内存：以磁盘落成为准。
-    // autostart 的真实状态以注册表为准（get_autostart 每次重读），文件里那份只是缓存。
-    let old_db = app
+fn save_settings_blocking(app: &AppHandle, patch: serde_json::Value) -> Result<(), String> {
+    let state = app
         .try_state::<SettingsState>()
-        .map(|s| country_db_path(&s))
-        .unwrap_or_default();
-    // 国家库只在路径真的变了才重载：MMDB 有 8 MB，每次改滑块都读一遍没有意义。
-    let new_db = value
-        .get("countryDbPath")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if new_db != old_db {
-        apply_country_db(&value)?;
-    }
+        .ok_or("设置尚未初始化，请稍后重试")?;
+    let path = data_dir(app)?.join(SETTINGS_FILE);
+    state.update(|current| {
+        save_settings_update(
+            current,
+            &patch,
+            |value| persist_settings(&path, value),
+            get_autostart_impl,
+            set_autostart_impl,
+        )
+    })
+}
 
-    let path = data_dir(&app)?.join(SETTINGS_FILE);
-    let pretty =
-        serde_json::to_string_pretty(&value).map_err(|e| format!("设置序列化失败: {e}"))?;
-    // 原子落盘：写一半崩溃会让 settings.json 变半截 JSON，下次加载解析失败即静默回退默认值。
-    crate::write_atomic(&path, pretty.as_bytes()).map_err(|e| format!("保存设置失败: {e}"))?;
-
-    if let Some(state) = app.try_state::<SettingsState>() {
-        *state.inner.lock().unwrap_or_else(|e| e.into_inner()) = value.clone();
-    }
-
-    // 只在 autostart 真的翻转时才碰注册表：改个速率单位也要 spawn 一次 reg.exe
-    // 是纯浪费（原实现无条件执行）。旧值从内存态取 —— 文件里那份可能过时，
-    // 但 get_autostart 每次都以注册表为准，这里只是省掉一次无意义的写入。
-    let want = value.get("autostart").and_then(|v| v.as_bool());
-    let have = app
-        .try_state::<SettingsState>()
-        .and_then(|s| autostart_of(&s.inner.lock().unwrap_or_else(|e| e.into_inner())));
-    if let Some(want) = want {
-        // have 为 None = 内存态里压根没有这一项（首次保存），当作与 want 不同，写一次。
-        if Some(want) != have {
-            set_autostart_impl(want)?;
+fn save_settings_update(
+    current: &serde_json::Value,
+    patch: &serde_json::Value,
+    persist: impl FnOnce(&serde_json::Value) -> Result<(), String>,
+    read_autostart: impl FnOnce() -> Result<bool, String>,
+    write_autostart: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<(serde_json::Value, ()), String> {
+    let patch = patch.as_object().ok_or("设置 JSON 必须是对象")?;
+    let mut next = current.clone();
+    for (k, v) in patch {
+        if !matches!(k.as_str(), "countryDbPath" | "autostart") {
+            next[k.as_str()] = v.clone();
         }
     }
-    Ok(())
+    sanitize(&mut next);
+    if let Some(want) = patch.get("autostart").and_then(serde_json::Value::as_bool) {
+        // 缓存可落后于注册表。只比较真实值，失败不发布请求值，下一次仍可重试。
+        if read_autostart()? != want {
+            write_autostart(want)?;
+        }
+        next["autostart"] = json!(want);
+    }
+    persist(&next)?;
+    Ok((next, ()))
+}
+
+fn persist_settings(path: &std::path::Path, value: &serde_json::Value) -> Result<(), String> {
+    let pretty = serde_json::to_vec_pretty(value).map_err(|e| format!("设置序列化失败: {e}"))?;
+    crate::write_atomic(path, &pretty).map_err(|e| format!("保存设置失败: {e}"))
 }
 
 /// 当前生效的国家库描述（JSON）：模式、路径、库类型、构建日期、节点数。
@@ -367,32 +359,50 @@ pub fn country_db_info() -> String {
 }
 
 /// 指定自定义国家库路径（空串 = 用回内嵌库）。
-///
-/// 顺序是「先验证、再写设置、最后生效」：probe 用独立的 reader 试打开，
-/// 坏文件在这里就被挡住，不会先写进设置再失败留下一个下次启动仍会报错的配置。
 #[tauri::command]
-pub fn set_country_db(app: AppHandle, path: String) -> Result<String, String> {
+pub async fn set_country_db(app: AppHandle, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || set_country_db_blocking(&app, &path))
+        .await
+        .map_err(|e| format!("切换国家库任务失败：{e}"))?
+}
+
+fn set_country_db_blocking(app: &AppHandle, path: &str) -> Result<String, String> {
+    let state = app
+        .try_state::<SettingsState>()
+        .ok_or("设置尚未初始化，请稍后重试")?;
+    let settings_path = data_dir(app)?.join(SETTINGS_FILE);
     let trimmed = path.trim();
-    if !trimmed.is_empty() {
-        crate::geo::probe(std::path::Path::new(trimmed))?;
+    let info = state.update(|current| {
+        if !trimmed.is_empty() {
+            crate::geo::probe(std::path::Path::new(trimmed))?;
+        }
+        switch_country_db(
+            current,
+            trimmed,
+            |value| persist_settings(&settings_path, value),
+            apply_country_db,
+        )
+    })?;
+    serde_json::to_string(&info).map_err(|e| format!("国家库状态序列化失败：{e}"))
+}
+
+fn switch_country_db<T>(
+    current: &serde_json::Value,
+    path: &str,
+    persist: impl Fn(&serde_json::Value) -> Result<(), String>,
+    apply: impl FnOnce(&serde_json::Value) -> Result<T, String>,
+) -> Result<(serde_json::Value, T), String> {
+    let mut next = current.clone();
+    next["countryDbPath"] = json!(path);
+    persist(&next)?;
+    // 若文件在 probe 后消失或损坏，apply 会保留正在用的库，也恢复原配置。
+    match apply(&next) {
+        Ok(info) => Ok((next, info)),
+        Err(e) => match persist(current) {
+            Ok(()) => Err(e),
+            Err(rollback) => Err(format!("{e}；恢复原国家库配置失败：{rollback}")),
+        },
     }
-    let mut value = match app.try_state::<SettingsState>() {
-        Some(state) => state
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
-        None => merged_with_defaults(read_settings_file(&data_dir(&app)?.join(SETTINGS_FILE))),
-    };
-    value["countryDbPath"] = serde_json::Value::String(trimmed.to_string());
-    // 调阻塞版而非 async 的 save_settings：本命令是同步命令，不能跨 await。
-    // 代价是这条路径上会阻塞主线程，但它只在用户手动挑库时触发一次，
-    // 且下面已经先 probe 过文件，真正贵的读盘解析只发生一次。
-    save_settings_blocking(
-        app,
-        serde_json::to_string(&value).map_err(|e| e.to_string())?,
-    )?;
-    Ok(country_db_info())
 }
 
 /// 弹出系统文件选择框挑一个 MMDB，选中即生效（取消返回空串，调用方无动作）。
@@ -416,7 +426,7 @@ pub async fn pick_country_db(app: AppHandle) -> Result<String, String> {
     let Some(p) = picked else {
         return Ok("".into());
     };
-    set_country_db(app, p.to_string())
+    set_country_db(app, p.to_string()).await
 }
 
 /// 应用数据目录的绝对路径。设置屏「关于」列展示它，用户要找日志和 history.db 时有个去处。
@@ -463,40 +473,43 @@ pub fn open_collector_log() -> Result<String, String> {
 /// 工作线程上，但里面直接调 `.output()` 一样是阻塞 —— 必须再套一层 spawn_blocking。
 #[tauri::command]
 pub async fn get_autostart() -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let out = std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                AUTOSTART_VALUE,
-            ])
-            .output()
-            .map_err(|e| format!("读取开机自启失败: {e}"))?;
-        Ok(out.status.success())
-    })
-    .await
-    .map_err(|e| format!("读取开机自启任务失败: {e}"))?
+    tauri::async_runtime::spawn_blocking(get_autostart_impl)
+        .await
+        .map_err(|e| format!("读取开机自启任务失败: {e}"))?
 }
 
-/// 设置/取消开机自启：写/删 HKCU\...\Run\NetPeek，值为当前 exe 路径。
-/// 同 get_autostart：阻塞的 reg 调用放 spawn_blocking，不占主线程。
+fn get_autostart_impl() -> Result<bool, String> {
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            AUTOSTART_VALUE,
+        ])
+        .output()
+        .map_err(|e| format!("读取开机自启失败: {e}"))?;
+    Ok(out.status.success())
+}
+
+/// 设置/取消开机自启：与保存命令共用比较、持久化和写锁。
 #[tauri::command]
-pub async fn set_autostart(enabled: bool) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || set_autostart_impl(enabled))
-        .await
-        .map_err(|e| format!("设置开机自启任务失败: {e}"))?
+pub async fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_settings_blocking(&app, json!({"autostart": enabled}))
+    })
+    .await
+    .map_err(|e| format!("设置开机自启任务失败: {e}"))?
 }
 
 fn set_autostart_impl(enabled: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("定位程序路径失败: {e}"))?;
-    if enabled {
+    let out = if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("定位程序路径失败: {e}"))?;
         // 路径必须带引号存进 Run 键：安装目录常含空格（C:\Program Files\...），
         // Windows 用 CreateProcess 启动未加引号的 Run 项时会按空格逐段试探
         //（先试 C:\Program.exe 再试完整路径），轻则启动失败，重则被同目录下
         // 抢跑的 Program.exe 劫持。存成带引号的 REG_SZ 消除歧义。
         let quoted = format!("\"{}\"", exe.to_string_lossy());
-        let out = std::process::Command::new("reg")
+        std::process::Command::new("reg")
             .args([
                 "add",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -509,15 +522,8 @@ fn set_autostart_impl(enabled: bool) -> Result<(), String> {
                 "/f",
             ])
             .output()
-            .map_err(|e| format!("设置开机自启失败: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "设置开机自启失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
     } else {
-        let _ = std::process::Command::new("reg")
+        std::process::Command::new("reg")
             .args([
                 "delete",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -526,7 +532,14 @@ fn set_autostart_impl(enabled: bool) -> Result<(), String> {
                 "/f",
             ])
             .output()
-            .map_err(|e| format!("取消开机自启失败: {e}"))?;
+    };
+    let action = if enabled { "设置" } else { "取消" };
+    let out = out.map_err(|e| format!("{action}开机自启失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{action}开机自启失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(())
 }
@@ -661,6 +674,177 @@ mod tests {
             merged(json!({ "countryDbPath": "Z:\\暂时没有\\x.mmdb" }))["countryDbPath"].as_str(),
             Some("Z:\\暂时没有\\x.mmdb")
         );
+    }
+
+    #[test]
+    fn normal_save_preserves_latest_country_db_and_skips_autostart() {
+        let state = SettingsState::new(merged(json!({
+            "countryDbPath": "latest.mmdb", "autostart": true, "futureFlag": 7
+        })));
+        for patch in [
+            json!({"rateUnit": "mb", "countryDbPath": "stale.mmdb"}),
+            json!({"rateUnit": "mb", "countryDbPath": "", "autostart": "false"}),
+            json!({"rateUnit": "mb"}),
+        ] {
+            state
+                .update(|current| {
+                    save_settings_update(
+                        current,
+                        &patch,
+                        |value| {
+                            assert_eq!(value["countryDbPath"], "latest.mmdb");
+                            assert_eq!(value["autostart"], true);
+                            assert_eq!(value["futureFlag"], 7);
+                            assert_eq!(value["rateUnit"], "mb");
+                            Ok(())
+                        },
+                        || panic!("普通保存不应读注册表"),
+                        |_| panic!("普通保存不应写注册表"),
+                    )
+                })
+                .unwrap();
+        }
+        assert_eq!(state.snapshot()["countryDbPath"], "latest.mmdb");
+    }
+
+    #[test]
+    fn autostart_compares_actual_state_and_retries_failed_write() {
+        use std::cell::Cell;
+
+        for want in [false, true] {
+            // 文件缓存已经等于请求值，注册表却不同；仍得写，两种翻转都要能重试。
+            let state = SettingsState::new(merged(json!({"autostart": want})));
+            let actual = Cell::new(!want);
+            let patch = json!({"autostart": want, "rateUnit": "gb"});
+            assert!(state
+                .update(|current| save_settings_update(
+                    current,
+                    &patch,
+                    |_| panic!("注册表写入失败不应发布新配置"),
+                    || Ok(actual.get()),
+                    |enabled| {
+                        assert_eq!(enabled, want);
+                        Err("注册表写失败".into())
+                    },
+                ))
+                .is_err());
+            assert_eq!(state.snapshot()["rateUnit"], "auto");
+
+            state
+                .update(|current| {
+                    save_settings_update(
+                        current,
+                        &patch,
+                        |next| {
+                            assert_eq!(next["autostart"], want);
+                            assert_eq!(actual.get(), want, "先同步注册表，再持久化配置");
+                            Ok(())
+                        },
+                        || Ok(actual.get()),
+                        |enabled| {
+                            actual.set(enabled);
+                            Ok(())
+                        },
+                    )
+                })
+                .unwrap();
+            assert_eq!(state.snapshot()["rateUnit"], "gb");
+
+            let stale = merged(json!({"autostart": !want}));
+            let (next, ()) = save_settings_update(
+                &stale,
+                &patch,
+                |_| Ok(()),
+                || Ok(actual.get()),
+                |_| panic!("实际状态已经正确，无须再写注册表"),
+            )
+            .unwrap();
+            assert_eq!(next["autostart"], want);
+        }
+    }
+
+    #[test]
+    fn failed_country_switch_preserves_previous_state() {
+        use std::cell::RefCell;
+
+        let state = SettingsState::new(merged(json!({"countryDbPath": "previous.mmdb"})));
+        let disk = RefCell::new(state.snapshot());
+        let result = state.update(|current| {
+            switch_country_db(
+                current,
+                "new.mmdb",
+                |_| Err("磁盘不可写".into()),
+                |_| -> Result<(), String> { panic!("保存失败不能切换实际使用的库") },
+            )
+        });
+        assert!(result.is_err());
+        let result = state.update(|current| {
+            switch_country_db(
+                current,
+                "new.mmdb",
+                |value| {
+                    *disk.borrow_mut() = value.clone();
+                    Ok(())
+                },
+                |_| {
+                    assert_eq!(disk.borrow()["countryDbPath"], "new.mmdb");
+                    Err::<(), _>("库文件在校验后被移除".into())
+                },
+            )
+        });
+        assert!(result.is_err());
+        assert_eq!(disk.borrow()["countryDbPath"], "previous.mmdb");
+        assert_eq!(*disk.borrow(), state.snapshot());
+    }
+
+    #[test]
+    fn ordinary_save_and_country_switch_merge_under_same_writer_lock() {
+        use std::sync::mpsc;
+
+        for country_first in [true, false] {
+            let state = SettingsState::new(merged(json!({"countryDbPath": "old.mmdb"})));
+            let disk = Mutex::new(state.snapshot());
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            let update = |country, first| {
+                state
+                    .update(|current| {
+                        let persist = |value: &serde_json::Value| {
+                            if first {
+                                entered_tx.send(()).unwrap();
+                                release_rx.lock().unwrap().recv().unwrap();
+                            }
+                            *disk.lock().unwrap() = value.clone();
+                            Ok(())
+                        };
+                        if country {
+                            switch_country_db(current, "new.mmdb", persist, |_| Ok(()))
+                        } else {
+                            save_settings_update(
+                                current,
+                                &json!({"rateUnit": "mb", "countryDbPath": "old.mmdb"}),
+                                persist,
+                                || panic!("普通保存不应读注册表"),
+                                |_| panic!("普通保存不应写注册表"),
+                            )
+                        }
+                    })
+                    .unwrap();
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| update(country_first, true));
+                entered_rx.recv().unwrap();
+                let held = state.writer.try_lock().is_err();
+                scope.spawn(|| update(!country_first, false));
+                release_tx.send(()).unwrap();
+                assert!(held, "持久化期间写事务仍须持锁");
+            });
+            let final_value = state.snapshot();
+            assert_eq!(final_value["countryDbPath"], "new.mmdb");
+            assert_eq!(final_value["rateUnit"], "mb");
+            assert_eq!(*disk.lock().unwrap(), final_value);
+        }
     }
 
     #[test]

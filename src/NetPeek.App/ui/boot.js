@@ -22,10 +22,7 @@
   const layer = document.getElementById("bootLayer");
   if (!layer) return;                       // 标记没渲染出来就整段跳过
 
-  const win = (() => {
-    const t = window.__TAURI__;
-    return t && t.window ? t.window.getCurrentWindow() : null;
-  })();
+  const core = window.__TAURI__?.core;
 
   const REDUCED =
     window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -118,20 +115,12 @@
       if (REDUCED) layer.classList.add("is-static");
       else rewind();
 
-      if (win) {
-        try { await win.show(); } catch { /* 浏览器里预览时没有窗口，正常 */ }
+      if (core) {
+        try { await core.invoke('reveal_main_at_startup'); } catch { /* Rust 侧还有启动兜底 */ }
       }
 
-      // 从「窗口真正可见」起算动效下限：show 是一次异步 IPC，完成时刻才接近实际
-      // 露脸。放在 show 之前计的话，慢机器上窗口还没显示时间线就在走，
-      // 用户实际看到的动效会短于 2400ms（复审 P3）。
-      // setFocus 排在计时之后：它也是一次 IPC，放在前面会进一步吃掉动画头部
-      //（动画自 rewind 起跑，shownAt 越晚，用户错过的时间线越多）。
+      // 从显窗 IPC 完成后计时，避免慢机器在窗口露出前耗掉动效预算。
       shownAt = performance.now();
-
-      if (win) {
-        try { await win.setFocus(); } catch { /* 同上 */ }
-      }
 
       poll = window.setInterval(tick, 90);
       hardTimer = window.setTimeout(() => dismiss("hard-cap"), HARD_CAP);

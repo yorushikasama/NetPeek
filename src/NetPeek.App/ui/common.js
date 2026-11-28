@@ -103,6 +103,12 @@ window.NetPeekCommon = {
     return Number.isFinite(n) ? n : 0;
   },
 
+  /** 把原始帧增量换成字节/秒。旧帧或非法时长沿用 1 秒口径。 */
+  bytesPerSecond(bytes, durationMs) {
+    const ms = Number.isSafeInteger(durationMs) && durationMs > 0 ? durationMs : 1000;
+    return (Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / (ms / 1000);
+  },
+
   /**
    * 速率格式化。unit 为 'auto' | 'kb' | 'mb' | 'gb'（设置屏的「速率单位」）。
    * 固定档直接换算，auto 档按量级选档。

@@ -87,7 +87,6 @@ await page.addInitScript(
             : null;
 
     const winObj = {
-      show() { mark("win.show"); return Promise.resolve(); },
       setFocus() { mark("win.setFocus"); return Promise.resolve(); },
       isMaximized() { return Promise.resolve(false); },
       onResized() { mark("win.onResized"); return Promise.resolve(() => {}); },
@@ -100,6 +99,7 @@ await page.addInitScript(
         async invoke(cmd) {
           mark("invoke:" + cmd);
           await sleep(latOf(cmd));
+          if (cmd === 'reveal_main_at_startup') { mark('win.show'); return true; }
           return retOf(cmd);
         },
       },

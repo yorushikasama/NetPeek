@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\NetPeek.Installer\Install\Defs.cs" Link="Defs.cs" />
+    <Compile Include="..\NetPeek.Installer\Install\UninstallFiles.cs" Link="UninstallFiles.cs" />
+    <Compile Include="..\NetPeek.Installer\Install\InstallTransaction.cs" Link="InstallTransaction.cs" />
+    <Compile Include="..\NetPeek.Installer\Install\InstallVolume.cs" Link="InstallVolume.cs" />
+    <Compile Include="..\NetPeek.Installer\Install\Svc.cs" Link="Svc.cs" />
+    <Compile Include="..\NetPeek.Installer\Install\UninstallFlow.cs" Link="UninstallFlow.cs" />
+    <Compile Include="..\NetPeek.Installer\Install\InstallFlow.cs" Link="InstallFlow.cs" />
+    <Compile Include="..\NetPeek.Installer\Install\Payload.cs" Link="Payload.cs" />
+    <Compile Include="..\NetPeek.Installer\Install\SetupLog.cs" Link="SetupLog.cs" />
+  </ItemGroup>
+</Project>
