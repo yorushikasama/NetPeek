@@ -179,6 +179,37 @@ public class ProcessIdentityTests
         Assert.False(meta.Alive, "走兜底路径说明句柄没开出来，按不存活处理");
     }
 
+    [Fact]
+    public void Snapshot_fallback_skips_special_pids_and_reuses_normal_lookup()
+    {
+        const uint normalPid = 42;
+        const long startTime = 123_456;
+        var reads = 0;
+        using var cache = new ProcessMetadataCache(null, _ => default, () =>
+        {
+            reads++;
+            return new() { [normalPid] = ("ordinary", startTime) };
+        });
+        var resolve = typeof(ProcessMetadataCache).GetMethod(
+            "ResolveWithoutHandle",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        ProcessMeta Lookup(uint pid) => (ProcessMeta)resolve.Invoke(cache, [pid, now])!;
+
+        Assert.Equal("System Idle Process", Lookup(0).Name);
+        Assert.Equal("System", Lookup(4).Name);
+        for (uint pid = 0; pid <= 4; pid++)
+        {
+            Assert.Equal(0, Lookup(pid).StartTimeUtcFileTime);
+        }
+        Assert.Equal(0, reads);
+
+        var ordinary = Lookup(normalPid);
+        Assert.Equal("ordinary", ordinary.Name);
+        Assert.Equal(startTime, ordinary.StartTimeUtcFileTime);
+        Assert.Equal(1, reads);
+    }
+
     /// <summary>不存在的 PID：快照里没有它，兜底如实返回 0（而不是编一个数）。</summary>
     [Fact]
     public void ResolveWithoutHandle_unknown_pid_yields_zero()

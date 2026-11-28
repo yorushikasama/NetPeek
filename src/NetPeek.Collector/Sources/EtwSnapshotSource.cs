@@ -905,33 +905,18 @@ public sealed class EtwSnapshotSource : ISnapshotSource, IDisposable
             return false;
         }
 
-        // 不用 IPAddress.IsLoopbackAddress：TraceEvent 3.2.6 是 netstandard2.0 程序集，
-        // 编译时 System.Net.IPAddress 会绑到那一版上，而 IsLoopbackAddress 是 .NET Core 3.0
-        // 才加的，编译不过（实测 CS1061）。这里直接比字节，任何目标框架下都成立。
-        if (addr.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        // 普通 IPv6 不需要取字节；映射地址直接读内嵌的 IPv4，避免 MapToIPv4 分配。
+        var ipv6 = addr.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+        if (ipv6 && !addr.IsIPv4MappedToIPv6)
         {
-            // ::1 全是 0 只有末位 1；IPv4-mapped（::ffff:127.x）也在此族，交给下面统一判定。
-            if (addr.Equals(IPAddress.IPv6Loopback))
-            {
-                return true;
-            }
-
-            if (addr.IsIPv4MappedToIPv6)
-            {
-                return IsLoopbackV4(addr.MapToIPv4());
-            }
-
-            return false;
+            return addr.Equals(IPAddress.IPv6Loopback);
         }
 
-        return IsLoopbackV4(addr);
-    }
-
-    /// <summary>IPv4 回环：127.0.0.0/8 整个网段，不只是 127.0.0.1。</summary>
-    private static bool IsLoopbackV4(IPAddress addr)
-    {
-        var bytes = addr.GetAddressBytes();
-        return bytes.Length == 4 && bytes[0] == 127;
+        // IPv4 回环是整个 127/8；映射地址的 IPv4 从第 12 个字节偏移开始。
+        Span<byte> bytes = stackalloc byte[16];
+        return addr.TryWriteBytes(bytes, out var written)
+            && written == (ipv6 ? 16 : 4)
+            && bytes[ipv6 ? 12 : 0] == 127;
     }
 
     public TrafficSnapshot GetSnapshot() => GetSnapshot(out _);

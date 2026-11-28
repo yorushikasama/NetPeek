@@ -139,6 +139,7 @@ public sealed class ProcessMetadataCache : IDisposable
     // 名字与启动时间同源是刻意的：必须来自**同一次**快照，否则会拼出一个
     // 「A 进程的名字 + B 进程的启动时间」的身份键（PID 复用窗口内）。原来的实现正是
     // 名字走快照、启动时间走句柄，两条路不一致时就会产生 start_ts=0 的孤儿行。
+    private readonly Func<Dictionary<uint, (string Name, long StartTimeUtcFileTime)>> _readSnapshot;
     private Dictionary<uint, (string Name, long StartTimeUtcFileTime)> _snapshot = new();
     private long _snapshotAtMs;
 
@@ -146,10 +147,12 @@ public sealed class ProcessMetadataCache : IDisposable
     {
     }
 
-    internal ProcessMetadataCache(TimeSpan? ttl, Func<uint, ProcessMeta> resolveStartedProcess)
+    internal ProcessMetadataCache(TimeSpan? ttl, Func<uint, ProcessMeta> resolveStartedProcess,
+        Func<Dictionary<uint, (string Name, long StartTimeUtcFileTime)>>? readSnapshot = null)
     {
         _ttlMs = (long)(ttl ?? TimeSpan.FromSeconds(5)).TotalMilliseconds;
         _resolveStartedProcess = resolveStartedProcess;
+        _readSnapshot = readSnapshot ?? SystemProcessSnapshot.Read;
 
         // 后台解析线程：把 OpenProcess / GetProcessTimes 这些同步内核调用从 ETW 派发线程
         // 挪出来。稳态下队列基本为空，新 Start 在微秒~毫秒级被取走，进程通常还活着，
@@ -408,6 +411,8 @@ public sealed class ProcessMetadataCache : IDisposable
     /// <summary>从全系统进程快照取名字，快照过期时重建。</summary>
     private string NameOf(uint pid, long now)
     {
+        // 全系统快照不收录这些 PID，刷新也查不到。
+        if (pid <= 4) return string.Empty;
         EnsureSnapshot(now);
         return _snapshot.TryGetValue(pid, out var e) ? e.Name : "";
     }
@@ -418,6 +423,7 @@ public sealed class ProcessMetadataCache : IDisposable
     /// </summary>
     private long StartTimeFromSnapshot(uint pid, long now)
     {
+        if (pid <= 4) return 0;
         EnsureSnapshot(now);
         return _snapshot.TryGetValue(pid, out var e) ? e.StartTimeUtcFileTime : 0;
     }
@@ -441,7 +447,7 @@ public sealed class ProcessMetadataCache : IDisposable
     /// </summary>
     private void RebuildSnapshot(long now)
     {
-        var index = SystemProcessSnapshot.Read();
+        var index = _readSnapshot();
         if (index.Count == 0)
         {
             // 拿不到快照就沿用上一份（哪怕过期）：空手而归会让整帧的名字全丢。

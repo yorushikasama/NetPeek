@@ -347,7 +347,7 @@ pub fn record(state: &Arc<HistoryState>, snap: &Value) {
     //（空闲、锁屏），进循环前先 entry(minute) 会给每一分钟留一个空 HashMap。
     // 空桶落库时被 flush_due 跳过，看似无害，但它占着 MAX_PENDING_MINUTES 的名额：
     // init 真的失败时，一串空分钟会把**真正有流量**的那几分钟挤出积压上限。
-    let mut frame: Vec<((i64, i64), (String, i64, i64))> = Vec::new();
+    let mut frame: Vec<((i64, i64), (&str, i64, i64))> = Vec::new();
     for p in procs {
         let Some(pid) = p.get("Pid").and_then(Value::as_i64) else {
             continue;
@@ -386,11 +386,7 @@ pub fn record(state: &Arc<HistoryState>, snap: &Value) {
             .and_then(Value::as_i64)
             .map(|ms| ms / 1000)
             .unwrap_or(0);
-        let name = p
-            .get("Name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let name = p.get("Name").and_then(Value::as_str).unwrap_or("");
         frame.push(((pid, start_ts), (name, down, up)));
     }
     if dropped_frame_procs > 0 {
@@ -409,17 +405,19 @@ pub fn record(state: &Arc<HistoryState>, snap: &Value) {
     let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
     let bucket = pending.entry(minute).or_default();
     for (key, (name, down, up)) in frame {
-        bucket
-            .entry(key)
-            .and_modify(|(n, d, u)| {
+        match bucket.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (stored, d, u) = entry.get_mut();
                 *d += down;
                 *u += up;
-                // 名字几乎每帧不变，只有变化时才 clone，避免每帧无谓的 String 分配。
-                if !name.is_empty() && *n != name {
-                    *n = name.clone();
+                if !name.is_empty() && stored.as_str() != name {
+                    *stored = name.to_owned();
                 }
-            })
-            .or_insert((name, down, up));
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((name.to_owned(), down, up));
+            }
+        }
     }
 }
 
@@ -901,6 +899,35 @@ mod tests {
         assert_eq!(bucket.len(), 1, "同 (pid, start_ts) 应合并为一行");
         let (name, down, up) = bucket.get(&(1, 1)).expect("应有该进程条目");
         assert_eq!((name.as_str(), *down, *up), ("a.exe", 150, 10));
+    }
+
+    #[test]
+    fn record_repeated_names_keep_totals_and_preserve_last_known_name() {
+        let state = HistoryState::new();
+        let minute = this_minute();
+        let processes: Vec<_> = (10..110)
+            .map(|pid| json!({"Pid": pid, "StartTimeUnixMs": 1000, "Name": "a.exe", "DownloadBytes": 100, "UploadBytes": 20}))
+            .collect();
+        let snap = json!({"Status": "ok", "TimestampUnixMs": (minute + 10) * 1000, "Processes": processes});
+        for _ in 0..60 {
+            record(&state, &snap);
+        }
+        let bucket = bucket_at(&state, minute);
+        assert_eq!(bucket.len(), 100);
+        assert!(bucket.values().all(|(name, down, up)| {
+            (name.as_str(), *down, *up) == ("a.exe", 6000, 1200)
+        }));
+
+        let changed = json!({
+            "Status": "ok", "TimestampUnixMs": (minute + 11) * 1000,
+            "Processes": [
+                {"Pid": 10, "StartTimeUnixMs": 1000, "Name": "", "DownloadBytes": 1},
+                {"Pid": 10, "StartTimeUnixMs": 1000, "Name": "b.exe", "DownloadBytes": 2},
+                {"Pid": 10, "StartTimeUnixMs": 1000, "UploadBytes": 3},
+            ],
+        });
+        record(&state, &changed);
+        assert_eq!(bucket_at(&state, minute)[&(10, 1)], ("b.exe".to_owned(), 6003, 1203));
     }
 
     #[test]
